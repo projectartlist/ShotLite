@@ -9,6 +9,7 @@
 **English** · [Türkçe](README.tr.md)
 
 [![CI](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml/badge.svg)](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/projectartlist/ShotLite?color=0A84FF)](https://github.com/projectartlist/ShotLite/releases/latest)
 ![Platform](https://img.shields.io/badge/macOS-14.0%2B-0A84FF?style=flat&logo=apple&logoColor=white)
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat&logo=swift&logoColor=white)
 ![Dependencies](https://img.shields.io/badge/Dependencies-0-2EA043?style=flat)
@@ -144,14 +145,28 @@ ShotLite/
 
 ---
 
-## Build & Install from Source
+## Download & Install
 
-### Requirements
+### Option 1: Download Prebuilt Release (Apple Silicon)
+
+1. Download **`ShotLite-v1.4.0-macos-arm64.dmg`** (or `.zip`) from [**GitHub Releases**](https://github.com/projectartlist/ShotLite/releases/latest).
+2. Drag **ShotLite.app** into `/Applications`.
+3. Because ShotLite is currently ad-hoc signed (open-source community build, not Apple Developer notarized), clear the macOS quarantine attribute once before opening:
+   ```bash
+   xattr -cr /Applications/ShotLite.app
+   open /Applications/ShotLite.app
+   ```
+
+> On Intel Macs (or if you prefer building locally), use Option 2 below — building from source takes ~15 seconds and needs zero external dependencies.
+
+### Option 2: Build & Install from Source
+
+#### Requirements
 
 - **macOS 14.0 (Sonoma)** or later (Apple Silicon or Intel)
 - **Swift 6.0+** (Xcode 16+ or Apple Command Line Tools)
 
-### 1. Clone & Run Tests
+#### 1. Clone & Run Tests
 
 ```bash
 git clone https://github.com/projectartlist/ShotLite.git
@@ -159,7 +174,7 @@ cd ShotLite
 bash scripts/test.sh
 ```
 
-### 2. Build & Install `/Applications/ShotLite.app`
+#### 2. Build & Install `/Applications/ShotLite.app`
 
 ```bash
 bash scripts/build-app.sh --install
@@ -168,7 +183,7 @@ open /Applications/ShotLite.app
 
 > **macOS Screen Recording Permission:** On first capture, macOS will ask for **Screen & System Audio Recording** permission (`System Settings → Privacy & Security → Screen & System Audio Recording`). Enable **ShotLite** and relaunch it once. Global hotkeys use Carbon and do **not** require Accessibility permission.
 
-### Build Options for Contributors
+#### Build Options for Contributors
 
 - Build without installing to `/Applications`:
   ```bash

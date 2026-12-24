@@ -9,6 +9,7 @@
 [English](README.md) · **Türkçe**
 
 [![CI](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml/badge.svg)](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml)
+[![Sürüm](https://img.shields.io/github/v/release/projectartlist/ShotLite?label=s%C3%BCr%C3%BCm&color=0A84FF)](https://github.com/projectartlist/ShotLite/releases/latest)
 ![Platform](https://img.shields.io/badge/macOS-14.0%2B-0A84FF?style=flat&logo=apple&logoColor=white)
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat&logo=swift&logoColor=white)
 ![Bağımlılık](https://img.shields.io/badge/Ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0-2EA043?style=flat)
@@ -144,14 +145,28 @@ ShotLite/
 
 ---
 
-## Kaynaktan Derleme ve Kurulum
+## İndir ve Kur
 
-### Gereksinimler
+### Seçenek 1: Hazır Sürümü İndir (Apple Silicon)
+
+1. [**GitHub Releases**](https://github.com/projectartlist/ShotLite/releases/latest) sayfasından **`ShotLite-v1.4.0-macos-arm64.dmg`** (veya `.zip`) dosyasını indirin.
+2. **ShotLite.app** uygulamasını `/Applications` klasörüne sürükleyin.
+3. ShotLite şu an açık kaynak topluluk derlemesi (ad-hoc imzalı, Apple notarized değil) olduğu için ilk açılıştan önce macOS karantina özniteliğini bir kez temizleyin:
+   ```bash
+   xattr -cr /Applications/ShotLite.app
+   open /Applications/ShotLite.app
+   ```
+
+> Intel Mac kullanıyorsanız veya yerelde kendiniz derlemek istiyorsanız aşağıdaki Seçenek 2'yi kullanabilirsiniz — sıfır harici bağımlılıkla derleme ~15 saniye sürer.
+
+### Seçenek 2: Kaynaktan Derleme ve Kurulum
+
+#### Gereksinimler
 
 - **macOS 14.0 (Sonoma)** veya üzeri (Apple Silicon veya Intel)
 - **Swift 6.0+** (Xcode 16+ veya Apple Command Line Tools)
 
-### 1. Klonla ve Testleri Çalıştır
+#### 1. Klonla ve Testleri Çalıştır
 
 ```bash
 git clone https://github.com/projectartlist/ShotLite.git
@@ -159,7 +174,7 @@ cd ShotLite
 bash scripts/test.sh
 ```
 
-### 2. Derle ve `/Applications/ShotLite.app` Olarak Kur
+#### 2. Derle ve `/Applications/ShotLite.app` Olarak Kur
 
 ```bash
 bash scripts/build-app.sh --install
@@ -168,7 +183,7 @@ open /Applications/ShotLite.app
 
 > **macOS Ekran Kaydı İzni:** İlk yakalamada macOS **Ekran ve Sistem Sesi Kaydı** izni isteyecektir (`Sistem Ayarları → Gizlilik ve Güvenlik → Ekran ve Sistem Sesi Kaydı`). **ShotLite**'ı etkinleştirip uygulamayı bir kez yeniden başlatmanız yeterlidir. Genel kısayollar Carbon kullandığı için Erişilebilirlik izni gerektirmez.
 
-### Geliştiriciler İçin Derleme Seçenekleri
+#### Geliştiriciler İçin Derleme Seçenekleri
 
 - `/Applications` altına kurmadan yalnız paket üretmek için:
   ```bash
