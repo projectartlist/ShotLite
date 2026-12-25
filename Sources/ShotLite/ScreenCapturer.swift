@@ -31,12 +31,12 @@ enum ScreenCapturer {
     @MainActor private static var cachedDisplaysByID: [CGDirectDisplayID: SCDisplay]?
     @MainActor private static var cachedExcludedApps: [SCRunningApplication] = []
     @MainActor private static var didInstallScreenObserver = false
-    @MainActor private static var cacheEvictionWork: DispatchWorkItem?
+    @MainActor private static var cacheEvictionTask: Task<Void, Never>?
 
     @MainActor
     static func invalidateDisplayCache() {
-        cacheEvictionWork?.cancel()
-        cacheEvictionWork = nil
+        cacheEvictionTask?.cancel()
+        cacheEvictionTask = nil
         cachedDisplaysByID = nil
         cachedExcludedApps.removeAll(keepingCapacity: false)
     }
@@ -45,14 +45,15 @@ enum ScreenCapturer {
     /// so long-running idle RAM settles back to bedrock.
     @MainActor
     static func scheduleIdleCacheEviction(afterSeconds delay: TimeInterval = 20.0) {
-        cacheEvictionWork?.cancel()
-        let work = DispatchWorkItem { @MainActor in
-            cacheEvictionWork = nil
+        cacheEvictionTask?.cancel()
+        let nanos = UInt64(max(0.0, delay) * 1_000_000_000.0)
+        cacheEvictionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            cacheEvictionTask = nil
             invalidateDisplayCache()
             MemoryStats.reclaimUnusedMemory()
         }
-        cacheEvictionWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Pre-warms `SCShareableContent` display descriptors when Screen Recording permission is already granted,
