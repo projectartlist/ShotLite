@@ -1,0 +1,35 @@
+name: Bug Report
+description: Report a crash, rendering glitch, memory retention issue, or incorrect behavior
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear, concise description of the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Press ⌥⇧A to start Area Capture...
+        2. Select region and press...
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: macOS version, Mac model (Apple Silicon / Intel), display setup, and ShotLite version.
+      placeholder: "macOS 15.4 · MacBook Pro M3 (2x Retina + external 4K) · ShotLite v1.6.0"
+    validations:
+      required: true
+  - type: textarea
+    id: memory
+    attributes:
+      label: Memory / Console Output (Optional)
+      description: If reporting a RAM or IOSurface issue, attach `vmmap --summary ShotLite | head -n 45`.
+      render: shell

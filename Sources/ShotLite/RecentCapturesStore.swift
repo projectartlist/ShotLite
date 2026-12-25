@@ -30,9 +30,15 @@ final class RecentCapturesStore {
         let tempPNGURL: URL
         let savedURL: URL?
         let title: String
+        let mediaBadge: String?
 
         var dimensionText: String {
             "\(Int(pixelSize.width))×\(Int(pixelSize.height))"
+        }
+
+        var isVideoOrGIF: Bool {
+            let ext = tempPNGURL.pathExtension.lowercased()
+            return ext == "mp4" || ext == "gif"
         }
     }
 
@@ -47,7 +53,8 @@ final class RecentCapturesStore {
         pixelSize: CGSize,
         tempFileURL: URL,
         savedURL: URL?,
-        title: String
+        title: String,
+        mediaBadge: String? = nil
     ) -> Item {
         let item = Item(
             id: UUID(),
@@ -56,7 +63,8 @@ final class RecentCapturesStore {
             thumbnail: thumbnail,
             tempPNGURL: tempFileURL,
             savedURL: savedURL,
-            title: title
+            title: title,
+            mediaBadge: mediaBadge
         )
 
         items.insert(item, at: 0)
@@ -66,6 +74,21 @@ final class RecentCapturesStore {
             try? fm.removeItem(at: evicted.tempPNGURL)
         }
         return item
+    }
+
+    func replaceThumbnail(forTempURL url: URL, with thumbnail: CGImage) {
+        guard let idx = items.firstIndex(where: { $0.tempPNGURL == url }) else { return }
+        let old = items[idx]
+        items[idx] = Item(
+            id: old.id,
+            timestamp: old.timestamp,
+            pixelSize: old.pixelSize,
+            thumbnail: thumbnail,
+            tempPNGURL: old.tempPNGURL,
+            savedURL: old.savedURL,
+            title: old.title,
+            mediaBadge: old.mediaBadge
+        )
     }
 
     func record(

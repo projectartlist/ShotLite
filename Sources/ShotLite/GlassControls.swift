@@ -2,13 +2,44 @@ import AppKit
 import QuartzCore
 import ShotLiteCore
 
+// MARK: - Unified Neutral Carbon Studio Design Tokens (Zero Blue/Purple Cast)
+
+@MainActor
+enum StudioTheme {
+    // True matte neutral carbon surfaces (Apple Control Center × Raycast × Dieter Rams)
+    static let canvas       = NSColor(srgbRed: 0.078, green: 0.078, blue: 0.086, alpha: 1.0)  // #141416
+    static let hudSurface   = NSColor(srgbRed: 0.086, green: 0.086, blue: 0.094, alpha: 0.95) // #161618 @ 95%
+    static let elevated     = NSColor(srgbRed: 0.114, green: 0.114, blue: 0.125, alpha: 1.0)  // #1D1D20
+    static let hover        = NSColor(srgbRed: 0.149, green: 0.149, blue: 0.165, alpha: 1.0)  // #26262A
+    static let pressed      = NSColor(srgbRed: 0.094, green: 0.094, blue: 0.106, alpha: 1.0)  // #18181B
+    static let recessed     = NSColor(srgbRed: 0.055, green: 0.055, blue: 0.063, alpha: 1.0)  // #0E0E10
+    static let footer       = NSColor(srgbRed: 0.063, green: 0.063, blue: 0.071, alpha: 1.0)  // #101012
+
+    // Crisp neutral hairlines
+    static let hairline       = NSColor.white.withAlphaComponent(0.085)
+    static let hairlineStrong = NSColor.white.withAlphaComponent(0.14)
+    static let hairlineHover  = NSColor.white.withAlphaComponent(0.20)
+    static let outerKeyline   = NSColor.black.withAlphaComponent(0.68)
+
+    // Typography hierarchy
+    static let textPrimary   = NSColor(srgbRed: 0.961, green: 0.961, blue: 0.969, alpha: 1.0) // #F5F5F7
+    static let textSecondary = NSColor(srgbRed: 0.604, green: 0.604, blue: 0.639, alpha: 1.0) // #9A9AA3
+    static let textTertiary  = NSColor(srgbRed: 0.408, green: 0.408, blue: 0.439, alpha: 1.0) // #686870
+
+    // Disciplined functional accents (never decorative neon)
+    static let accent      = NSColor(srgbRed: 0.039, green: 0.518, blue: 1.000, alpha: 1.0)   // #0A84FF
+    static let accentHover = NSColor(srgbRed: 0.118, green: 0.569, blue: 1.000, alpha: 1.0)   // #1E91FF
+    static let vermilion   = NSColor(srgbRed: 1.000, green: 0.271, blue: 0.227, alpha: 1.0)   // #FF453A
+    static let emerald     = NSColor(srgbRed: 0.188, green: 0.820, blue: 0.345, alpha: 1.0)   // #30D158
+    static let amber       = NSColor(srgbRed: 1.000, green: 0.839, blue: 0.039, alpha: 1.0)   // #FFD60A
+}
+
 // MARK: - Zero-RAM GPU Motion & Tactile Feedback Helpers
 
 @MainActor
 enum Motion {
-    static let snappyOut = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-    static let smoothOut = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-    static let elasticOut = CAMediaTimingFunction(controlPoints: 0.22, 1.24, 0.36, 1.0)
+    static let snappyOut = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
+    static let smoothOut = CAMediaTimingFunction(controlPoints: 0.25, 1.0, 0.40, 1.0)
 
     /// Computes a center-pivoted 3D scale + optional X/Y translation without changing `layer.anchorPoint`.
     /// Safe to use on Auto Layout managed AppKit views with zero frame jumping.
@@ -27,15 +58,15 @@ enum Motion {
         return t
     }
 
-    /// True Core Animation spring pop-in (visible, tactile, GPU-composited, 0 extra RAM).
+    /// Restrained, crisp native entrance (critically damped, zero cartoon overshoot).
     static func animateSpringPopIn(
         _ layer: CALayer?,
         bounds: CGRect,
         fromXOffset: CGFloat = 0,
-        fromYOffset: CGFloat = 16,
-        fromScale: CGFloat = 0.84,
-        stiffness: CGFloat = 330,
-        damping: CGFloat = 18
+        fromYOffset: CGFloat = 8,
+        fromScale: CGFloat = 0.95,
+        stiffness: CGFloat = 440,
+        damping: CGFloat = 32
     ) {
         guard let layer, bounds.width > 0, bounds.height > 0 else { return }
         layer.removeAnimation(forKey: "shotlite.popInOpacity")
@@ -44,7 +75,7 @@ enum Motion {
         let fade = CABasicAnimation(keyPath: "opacity")
         fade.fromValue = Float(0.0)
         fade.toValue = Float(1.0)
-        fade.duration = 0.16
+        fade.duration = 0.13
         fade.timingFunction = smoothOut
 
         let spring = CASpringAnimation(keyPath: "transform")
@@ -57,41 +88,42 @@ enum Motion {
             )
         )
         spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.mass = 0.85
+        spring.mass = 0.8
         spring.stiffness = stiffness
         spring.damping = damping
-        spring.initialVelocity = 2.0
-        spring.duration = min(0.46, spring.settlingDuration)
+        spring.initialVelocity = 0.5
+        spring.duration = min(0.24, spring.settlingDuration)
 
         layer.add(fade, forKey: "shotlite.popInOpacity")
         layer.add(spring, forKey: "shotlite.popInTransform")
     }
 
-    /// Lively spring pulse for button activation, tool selection, or shortcut confirmation.
+    /// Subtle micro-feedback confirmation pulse (restrained 2–4%, never cartoonish).
     static func animateSpringBounce(
         _ layer: CALayer?,
         bounds: CGRect,
-        peakScale: CGFloat = 1.16
+        peakScale: CGFloat = 1.04
     ) {
         guard let layer, bounds.width > 0, bounds.height > 0 else { return }
         layer.removeAnimation(forKey: "shotlite.springBounce")
 
+        let clampedScale = min(1.05, max(0.96, peakScale))
         let spring = CASpringAnimation(keyPath: "transform")
-        spring.fromValue = NSValue(caTransform3D: centeredScaleTransform(peakScale, in: bounds))
+        spring.fromValue = NSValue(caTransform3D: centeredScaleTransform(clampedScale, in: bounds))
         spring.toValue = NSValue(caTransform3D: CATransform3DIdentity)
-        spring.mass = 0.72
-        spring.stiffness = 440
-        spring.damping = 14
-        spring.duration = min(0.38, spring.settlingDuration)
+        spring.mass = 0.75
+        spring.stiffness = 460
+        spring.damping = 28
+        spring.duration = min(0.20, spring.settlingDuration)
         layer.add(spring, forKey: "shotlite.springBounce")
     }
 
     static func animatePopIn(
         _ layer: CALayer?,
         bounds: CGRect,
-        fromYOffset: CGFloat = 14,
-        fromScale: CGFloat = 0.86,
-        duration: CFTimeInterval = 0.24
+        fromYOffset: CGFloat = 6,
+        fromScale: CGFloat = 0.96,
+        duration: CFTimeInterval = 0.16
     ) {
         animateSpringPopIn(
             layer,
@@ -106,22 +138,24 @@ enum Motion {
 enum SoundFX {
     static func playShutter() {
         guard Preferences.shared.playSound else { return }
-        guard let sound = NSSound(named: NSSound.Name("Pop")) ?? NSSound(named: NSSound.Name("Tink")) else {
+        guard let base = NSSound(named: NSSound.Name("Pop")) ?? NSSound(named: NSSound.Name("Tink")) else {
             return
         }
-        sound.volume = 0.35
-        sound.play()
+        let instance = (base.copy() as? NSSound) ?? base
+        instance.volume = 0.35
+        instance.play()
     }
 
     static func playTick() {
         guard Preferences.shared.playSound else { return }
-        guard let sound = NSSound(named: NSSound.Name("Tink")) else { return }
-        sound.volume = 0.22
-        sound.play()
+        guard let base = NSSound(named: NSSound.Name("Tink")) else { return }
+        let instance = (base.copy() as? NSSound) ?? base
+        instance.volume = 0.22
+        instance.play()
     }
 }
 
-// MARK: - High-Contrast Native Frosted Obsidian Container (Zero Artificial Light Beams)
+// MARK: - High-Contrast Matte Neutral Carbon Container (Zero Blue Tint / Zero Artificial Glow)
 
 @MainActor
 class GlassDockContainer: NSView {
@@ -139,8 +173,8 @@ class GlassDockContainer: NSView {
     init(
         cornerRadius: CGFloat = 12,
         useBehindWindowBlending: Bool = false,
-        backingColor: NSColor = NSColor(srgbRed: 0.082, green: 0.088, blue: 0.106, alpha: 0.93),
-        borderColor: NSColor = NSColor.white.withAlphaComponent(0.17),
+        backingColor: NSColor = StudioTheme.hudSurface,
+        borderColor: NSColor = StudioTheme.hairlineStrong,
         borderWidth: CGFloat = 0.75
     ) {
         self.cornerRadius = cornerRadius
@@ -161,8 +195,7 @@ class GlassDockContainer: NSView {
         // Absorb clicks on dock padding so they never leak to the selection canvas behind.
     }
 
-    /// Official 9-slice rounded-corner mask for `NSVisualEffectView` (setting `layer.cornerRadius`
-    /// directly on `NSVisualEffectView` breaks behind-window backdrop compositing on macOS).
+    /// Official 9-slice rounded-corner mask for `NSVisualEffectView`.
     static func makeRoundedMaskImage(cornerRadius: CGFloat) -> NSImage {
         let r = max(1, cornerRadius)
         let edgeLength = r * 2 + 2
@@ -182,26 +215,22 @@ class GlassDockContainer: NSView {
         wantsLayer = true
         layer?.masksToBounds = false
         if !useBehindWindowBlending {
-            // In-canvas floating docks (OverlayWindow) cast their own Core Animation shadow.
-            // Standalone borderless panels use native WindowServer `panel.hasShadow = true`.
             layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = 0.48
-            layer?.shadowRadius = 22
-            layer?.shadowOffset = CGSize(width: 0, height: -9)
+            layer?.shadowOpacity = 0.42
+            layer?.shadowRadius = 18
+            layer?.shadowOffset = CGSize(width: 0, height: -7)
         }
 
         contentContainer.appearance = NSAppearance(named: .darkAqua)
         contentContainer.wantsLayer = true
         contentContainer.layer?.cornerRadius = cornerRadius
-        contentContainer.layer?.cornerCurve = .circular
+        contentContainer.layer?.cornerCurve = .continuous
         contentContainer.layer?.masksToBounds = true
         contentContainer.layer?.backgroundColor = backingColor.cgColor
         contentContainer.layer?.borderWidth = borderWidth
         contentContainer.layer?.borderColor = borderColor.cgColor
         contentContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        // Pure AppKit NSVisualEffectView with official maskImage + guaranteed high-contrast obsidian backing:
-        // zero SwiftUI/AttributeGraph/Metal shader overhead (~15-20 MB lower RAM) and >13:1 contrast even over pure white.
         let vev = NSVisualEffectView()
         vev.material = .hudWindow
         vev.blendingMode = useBehindWindowBlending ? .behindWindow : .withinWindow
@@ -245,7 +274,7 @@ class GlassDockContainer: NSView {
     }
 }
 
-// MARK: - Pixel-Aligned Interactive Glass Icon Button (Zero NSButtonCell Drift)
+// MARK: - Pixel-Aligned Interactive Neutral Icon Button
 
 @MainActor
 final class GlassIconButton: NSView {
@@ -255,9 +284,6 @@ final class GlassIconButton: NSView {
         didSet {
             if oldValue != isSelected {
                 updateVisuals(animated: true)
-                if isSelected && bounds.width > 0 {
-                    Motion.animateSpringBounce(layer, bounds: bounds, peakScale: 1.18)
-                }
             }
         }
     }
@@ -279,6 +305,7 @@ final class GlassIconButton: NSView {
     private let cornerRadius: CGFloat
     private let isDestructive: Bool
     private let showActiveIndicator: Bool
+    private let customAccentTint: NSColor?
     private var trackingAreaRef: NSTrackingArea?
     private var isHovered = false
     private var isPressed = false
@@ -290,25 +317,24 @@ final class GlassIconButton: NSView {
         size: CGFloat = 30,
         iconPointSize: CGFloat = 13.5,
         iconBox: CGFloat = 18,
-        cornerRadius: CGFloat = 8,
+        cornerRadius: CGFloat = 7.5,
         isDestructive: Bool = false,
         showActiveIndicator: Bool = false,
+        accentTint: NSColor? = nil,
         onClick: (() -> Void)? = nil
     ) {
         self.cornerRadius = cornerRadius
         self.isDestructive = isDestructive
         self.showActiveIndicator = showActiveIndicator
+        self.customAccentTint = accentTint
         self.onClick = onClick
         super.init(frame: .zero)
 
         self.toolTip = tooltip
         self.wantsLayer = true
         self.layer?.cornerRadius = cornerRadius
-        self.layer?.masksToBounds = false
-        self.layer?.shadowColor = NSColor(srgbRed: 0.08, green: 0.56, blue: 1.0, alpha: 1.0).cgColor
-        self.layer?.shadowOffset = CGSize(width: 0, height: -1)
-        self.layer?.shadowRadius = 8
-        self.layer?.shadowOpacity = 0
+        self.layer?.cornerCurve = .continuous
+        self.layer?.masksToBounds = true
         self.translatesAutoresizingMaskIntoConstraints = false
 
         if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
@@ -320,8 +346,8 @@ final class GlassIconButton: NSView {
         imageView.translatesAutoresizingMaskIntoConstraints = false
 
         indicatorBar.wantsLayer = true
-        indicatorBar.layer?.cornerRadius = 1.25
-        indicatorBar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.95).cgColor
+        indicatorBar.layer?.cornerRadius = 1.0
+        indicatorBar.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.92).cgColor
         indicatorBar.isHidden = true
         indicatorBar.translatesAutoresizingMaskIntoConstraints = false
 
@@ -339,8 +365,8 @@ final class GlassIconButton: NSView {
 
             indicatorBar.centerXAnchor.constraint(equalTo: centerXAnchor),
             indicatorBar.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -2),
-            indicatorBar.widthAnchor.constraint(equalToConstant: 11),
-            indicatorBar.heightAnchor.constraint(equalToConstant: 2.3),
+            indicatorBar.widthAnchor.constraint(equalToConstant: 10),
+            indicatorBar.heightAnchor.constraint(equalToConstant: 2.0),
         ])
 
         updateVisuals(animated: false)
@@ -352,17 +378,11 @@ final class GlassIconButton: NSView {
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        layer?.shadowPath = CGPath(
-            roundedRect: bounds,
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
-        CATransaction.commit()
+    func setSymbol(_ symbol: String, pointSize: CGFloat = 13) {
+        if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: toolTip) {
+            let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .medium)
+            imageView.image = sym.withSymbolConfiguration(cfg)
+        }
     }
 
     override func updateTrackingAreas() {
@@ -427,49 +447,43 @@ final class GlassIconButton: NSView {
         let borderColor: CGColor
         let borderWidth: CGFloat
         let tint: NSColor
-        let glowOpacity: Float
         let targetAlpha: CGFloat = isEnabled ? 1.0 : 0.28
 
         if isSelected {
-            bgColor = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: isPressed ? 0.82 : 0.94).cgColor
-            borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+            bgColor = StudioTheme.accent.withAlphaComponent(isPressed ? 0.80 : 0.94).cgColor
+            borderColor = NSColor.white.withAlphaComponent(0.16).cgColor
             borderWidth = 0.5
             tint = .white
-            glowOpacity = 0.0
         } else if isHovered && isEnabled {
             if isDestructive {
-                bgColor = NSColor(srgbRed: 1.0, green: 0.27, blue: 0.23, alpha: isPressed ? 0.36 : 0.24).cgColor
+                bgColor = StudioTheme.vermilion.withAlphaComponent(isPressed ? 0.30 : 0.20).cgColor
                 borderColor = NSColor.clear.cgColor
                 borderWidth = 0.0
-                tint = NSColor(srgbRed: 1.0, green: 0.52, blue: 0.48, alpha: 1.0)
-                glowOpacity = 0.0
+                tint = NSColor(srgbRed: 1.0, green: 0.48, blue: 0.44, alpha: 1.0)
             } else {
-                bgColor = NSColor.white.withAlphaComponent(isPressed ? 0.19 : 0.12).cgColor
+                bgColor = NSColor.white.withAlphaComponent(isPressed ? 0.16 : 0.10).cgColor
                 borderColor = NSColor.clear.cgColor
                 borderWidth = 0.0
-                tint = .white
-                glowOpacity = 0.0
+                tint = customAccentTint ?? StudioTheme.textPrimary
             }
         } else {
             bgColor = NSColor.clear.cgColor
             borderColor = NSColor.clear.cgColor
             borderWidth = 0.0
-            tint = NSColor.white.withAlphaComponent(0.84)
-            glowOpacity = 0.0
+            tint = customAccentTint ?? StudioTheme.textPrimary.withAlphaComponent(0.84)
         }
 
-        let scale: CGFloat = isPressed ? 0.93 : 1.0
+        let scale: CGFloat = isPressed ? 0.95 : 1.0
         let transform = (scale == 1.0)
             ? CATransform3DIdentity
             : Motion.centeredScaleTransform(scale, in: bounds)
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? (isPressed ? 0.07 : 0.11) : 0.0)
+        CATransaction.setAnimationDuration(animated ? (isPressed ? 0.06 : 0.10) : 0.0)
         CATransaction.setAnimationTimingFunction(Motion.snappyOut)
         layer?.backgroundColor = bgColor
         layer?.borderColor = borderColor
         layer?.borderWidth = borderWidth
-        layer?.shadowOpacity = glowOpacity
         layer?.transform = transform
         CATransaction.commit()
 
@@ -488,13 +502,12 @@ final class GlassIconButton: NSView {
     }
 }
 
-// MARK: - Primary Pill Button ("Kopyala ↵")
+// MARK: - Primary Action Pill Button ("Copy ↵")
 
 @MainActor
 final class GlassPrimaryButton: NSView {
     var onClick: (() -> Void)?
 
-    private let gradientLayer = CAGradientLayer()
     private let iconView = NSImageView()
     private let titleLabel: NSTextField
     private let keycapView = NSView()
@@ -504,7 +517,7 @@ final class GlassPrimaryButton: NSView {
     private var isPressed = false
     private var trackingMouseDown = false
 
-    private let cornerRadius: CGFloat = 8.5
+    private let cornerRadius: CGFloat = 8.0
 
     init(
         title: String,
@@ -520,20 +533,12 @@ final class GlassPrimaryButton: NSView {
 
         self.toolTip = tooltip
         self.wantsLayer = true
-        self.layer?.masksToBounds = false
-        self.layer?.shadowColor = NSColor.black.cgColor
-        self.layer?.shadowOpacity = 0.22
-        self.layer?.shadowRadius = 6
-        self.layer?.shadowOffset = CGSize(width: 0, height: -2)
+        self.layer?.cornerRadius = cornerRadius
+        self.layer?.cornerCurve = .continuous
+        self.layer?.masksToBounds = true
+        self.layer?.borderWidth = 0.5
+        self.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         self.translatesAutoresizingMaskIntoConstraints = false
-
-        gradientLayer.cornerRadius = cornerRadius
-        gradientLayer.masksToBounds = true
-        gradientLayer.borderWidth = 0.5
-        gradientLayer.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-        gradientLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
-        gradientLayer.endPoint = CGPoint(x: 0.5, y: 0.0)
-        layer?.addSublayer(gradientLayer)
 
         if let sym = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
             let cfg = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
@@ -551,17 +556,19 @@ final class GlassPrimaryButton: NSView {
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
         keycapView.wantsLayer = true
-        keycapView.layer?.cornerRadius = 4.5
-        keycapView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        keycapView.layer?.cornerRadius = 4.0
+        keycapView.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
         keycapView.translatesAutoresizingMaskIntoConstraints = false
 
         keycapLabel.font = NSFont.systemFont(ofSize: 10, weight: .semibold)
-        keycapLabel.textColor = NSColor.white.withAlphaComponent(0.94)
+        keycapLabel.textColor = NSColor.white.withAlphaComponent(0.92)
         keycapLabel.alignment = .center
         keycapLabel.translatesAutoresizingMaskIntoConstraints = false
         keycapView.addSubview(keycapLabel)
 
-        let stack = NSStackView(views: [iconView, titleLabel, keycapView])
+        let hasKeycap = !keycap.isEmpty
+        keycapView.isHidden = !hasKeycap
+        let stack = NSStackView(views: hasKeycap ? [iconView, titleLabel, keycapView] : [iconView, titleLabel])
         stack.orientation = .horizontal
         stack.alignment = .centerY
         stack.spacing = 6
@@ -569,18 +576,18 @@ final class GlassPrimaryButton: NSView {
         addSubview(stack)
 
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: 30),
+            heightAnchor.constraint(equalToConstant: 28),
 
-            iconView.widthAnchor.constraint(equalToConstant: 15),
-            iconView.heightAnchor.constraint(equalToConstant: 15),
+            iconView.widthAnchor.constraint(equalToConstant: 14),
+            iconView.heightAnchor.constraint(equalToConstant: 14),
 
-            keycapView.widthAnchor.constraint(equalToConstant: 18),
-            keycapView.heightAnchor.constraint(equalToConstant: 17),
+            keycapView.widthAnchor.constraint(equalToConstant: 17),
+            keycapView.heightAnchor.constraint(equalToConstant: 16),
             keycapLabel.centerXAnchor.constraint(equalTo: keycapView.centerXAnchor),
             keycapLabel.centerYAnchor.constraint(equalTo: keycapView.centerYAnchor),
 
-            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 11),
-            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: hasKeycap ? -7 : -10),
             stack.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
 
@@ -592,20 +599,6 @@ final class GlassPrimaryButton: NSView {
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradientLayer.frame = bounds
-        layer?.shadowPath = CGPath(
-            roundedRect: bounds,
-            cornerWidth: cornerRadius,
-            cornerHeight: cornerRadius,
-            transform: nil
-        )
-        CATransaction.commit()
-    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -661,28 +654,24 @@ final class GlassPrimaryButton: NSView {
     }
 
     private func updateVisuals(animated: Bool) {
-        let topColor: CGColor
-        let bottomColor: CGColor
+        let fill: CGColor
         if isPressed {
-            topColor = NSColor(srgbRed: 0.04, green: 0.44, blue: 0.90, alpha: 1.0).cgColor
-            bottomColor = NSColor(srgbRed: 0.01, green: 0.36, blue: 0.78, alpha: 1.0).cgColor
+            fill = NSColor(srgbRed: 0.025, green: 0.43, blue: 0.88, alpha: 1.0).cgColor
         } else if isHovered {
-            topColor = NSColor(srgbRed: 0.16, green: 0.58, blue: 1.0, alpha: 1.0).cgColor
-            bottomColor = NSColor(srgbRed: 0.04, green: 0.48, blue: 0.96, alpha: 1.0).cgColor
+            fill = StudioTheme.accentHover.cgColor
         } else {
-            topColor = NSColor(srgbRed: 0.10, green: 0.53, blue: 0.98, alpha: 1.0).cgColor
-            bottomColor = NSColor(srgbRed: 0.02, green: 0.44, blue: 0.92, alpha: 1.0).cgColor
+            fill = StudioTheme.accent.cgColor
         }
 
-        let scale: CGFloat = isPressed ? 0.96 : 1.0
+        let scale: CGFloat = isPressed ? 0.97 : 1.0
         let transform = (scale == 1.0)
             ? CATransform3DIdentity
             : Motion.centeredScaleTransform(scale, in: bounds)
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? (isPressed ? 0.07 : 0.12) : 0.0)
+        CATransaction.setAnimationDuration(animated ? (isPressed ? 0.06 : 0.10) : 0.0)
         CATransaction.setAnimationTimingFunction(Motion.snappyOut)
-        gradientLayer.colors = [topColor, bottomColor]
+        layer?.backgroundColor = fill
         layer?.transform = transform
         CATransaction.commit()
     }
@@ -701,10 +690,10 @@ final class GlassPrimaryButton: NSView {
 
 @MainActor
 final class GlassDivider: NSView {
-    init(height: CGFloat = 18) {
+    init(height: CGFloat = 16) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.white.withAlphaComponent(0.16).cgColor
+        layer?.backgroundColor = StudioTheme.hairlineStrong.cgColor
         layer?.cornerRadius = 0.5
         translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -776,18 +765,17 @@ final class MenuBrandHeaderView: NSView {
     }
 }
 
-// MARK: - Unmistakable 2-Layer GPU Capture Shutter Burst + Shockwave Ring (0 KB Idle RAM)
+// MARK: - Crisp GPU Shutter Feedback & Thumbnail Flight (0 KB Idle RAM)
 
 @MainActor
 final class CaptureFlashEffect {
     private static var activePanels: [NSPanel] = []
 
-    /// Fires an unmistakable electric-blue shockwave ring + translucent cyan-white shutter pulse
-    /// visible on BOTH dark AND bright white backgrounds, then self-destructs completely.
+    /// Fires a crisp optical aperture flash visible on dark and light backgrounds, then self-destructs.
     static func flash(rect screenRect: CGRect, isFullScreen: Bool = false) {
         guard screenRect.width >= 4, screenRect.height >= 4 else { return }
 
-        let pad: CGFloat = isFullScreen ? 0 : 28
+        let pad: CGFloat = isFullScreen ? 0 : 18
         let frame = screenRect.insetBy(dx: -pad, dy: -pad)
 
         let panel = NSPanel(
@@ -810,34 +798,28 @@ final class CaptureFlashEffect {
         canvas.wantsLayer = true
         canvas.layer?.masksToBounds = false
         if isFullScreen {
-            // 1× backing scale for fullscreen flash = 4× less transient IOSurface RAM!
             canvas.layer?.contentsScale = 1.0
         }
 
         let targetBounds = canvas.bounds.insetBy(dx: pad, dy: pad)
 
-        // Layer 1: High-visibility cyan-white shutter tint
+        // Crisp neutral optical flash (no neon cyan glow)
         let shutter = CALayer()
         shutter.frame = targetBounds
         if isFullScreen { shutter.contentsScale = 1.0 }
-        shutter.cornerRadius = isFullScreen ? 0 : 6
-        shutter.backgroundColor = NSColor(srgbRed: 0.42, green: 0.80, blue: 1.0, alpha: isFullScreen ? 0.30 : 0.44).cgColor
-        shutter.borderColor = NSColor.white.withAlphaComponent(0.95).cgColor
-        shutter.borderWidth = isFullScreen ? 3.5 : 2.0
+        shutter.cornerRadius = isFullScreen ? 0 : 4
+        shutter.backgroundColor = NSColor.white.withAlphaComponent(isFullScreen ? 0.22 : 0.30).cgColor
+        shutter.borderColor = NSColor.white.withAlphaComponent(0.92).cgColor
+        shutter.borderWidth = isFullScreen ? 2.5 : 1.5
         canvas.layer?.addSublayer(shutter)
 
-        // Layer 2: Expanding electric-blue neon shockwave ring (pops even on bright white screens!)
         let ring = CALayer()
         ring.frame = targetBounds
         if isFullScreen { ring.contentsScale = 1.0 }
-        ring.cornerRadius = isFullScreen ? 0 : 8
+        ring.cornerRadius = isFullScreen ? 0 : 5
         ring.backgroundColor = NSColor.clear.cgColor
-        ring.borderColor = NSColor(srgbRed: 0.06, green: 0.58, blue: 1.0, alpha: 1.0).cgColor
-        ring.borderWidth = isFullScreen ? 6.0 : 4.0
-        ring.shadowColor = NSColor(srgbRed: 0.06, green: 0.62, blue: 1.0, alpha: 1.0).cgColor
-        ring.shadowOpacity = 0.85
-        ring.shadowRadius = 10
-        ring.shadowOffset = .zero
+        ring.borderColor = NSColor.white.withAlphaComponent(0.82).cgColor
+        ring.borderWidth = isFullScreen ? 3.0 : 2.0
         canvas.layer?.addSublayer(ring)
 
         panel.contentView = canvas
@@ -847,7 +829,7 @@ final class CaptureFlashEffect {
         let shutterFade = CABasicAnimation(keyPath: "opacity")
         shutterFade.fromValue = Float(1.0)
         shutterFade.toValue = Float(0.0)
-        shutterFade.duration = 0.24
+        shutterFade.duration = 0.19
         shutterFade.timingFunction = Motion.smoothOut
         shutterFade.fillMode = .forwards
         shutterFade.isRemovedOnCompletion = false
@@ -856,35 +838,26 @@ final class CaptureFlashEffect {
         let ringFade = CABasicAnimation(keyPath: "opacity")
         ringFade.fromValue = Float(1.0)
         ringFade.toValue = Float(0.0)
-        ringFade.duration = 0.36
+        ringFade.duration = 0.26
         ringFade.timingFunction = Motion.smoothOut
         ringFade.fillMode = .forwards
         ringFade.isRemovedOnCompletion = false
         ring.add(ringFade, forKey: "ringFade")
 
-        let ringBorder = CABasicAnimation(keyPath: "borderWidth")
-        ringBorder.fromValue = CGFloat(isFullScreen ? 6.0 : 4.2)
-        ringBorder.toValue = CGFloat(0.8)
-        ringBorder.duration = 0.36
-        ringBorder.timingFunction = Motion.snappyOut
-        ringBorder.fillMode = .forwards
-        ringBorder.isRemovedOnCompletion = false
-        ring.add(ringBorder, forKey: "ringBorder")
-
         if !isFullScreen {
             let expand = CABasicAnimation(keyPath: "transform")
             expand.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
             expand.toValue = NSValue(
-                caTransform3D: Motion.centeredScaleTransform(1.06, in: ring.bounds)
+                caTransform3D: Motion.centeredScaleTransform(1.035, in: ring.bounds)
             )
-            expand.duration = 0.36
+            expand.duration = 0.26
             expand.timingFunction = Motion.snappyOut
             expand.fillMode = .forwards
             expand.isRemovedOnCompletion = false
             ring.add(expand, forKey: "ringExpand")
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.40) { [weak panel] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.30) { [weak panel] in
             MainActor.assumeIsolated {
                 guard let panel else { return }
                 panel.releaseBackingStoreAndClose()
@@ -895,8 +868,7 @@ final class CaptureFlashEffect {
         }
     }
 
-    /// Launches a sleek curved-arc flying miniature thumbnail from the captured screen region
-    /// straight into the bottom-right QuickPreviewHUD landing zone, then self-destructs (0 KB RAM).
+    /// Smoothly flies a tiny downscaled thumbnail into the bottom-right QuickPreviewHUD landing zone.
     static func flyThumbnail(
         image: CGImage,
         from sourceScreenRect: CGRect,
@@ -911,7 +883,6 @@ final class CaptureFlashEffect {
             return
         }
 
-        // Keep the temporary animation panel tightly bounded and 1× scale (4× smaller transient IOSurface, 0 KB after close)
         let screenBounds = screen.frame
         let clampedSrc = sourceScreenRect.intersection(screenBounds)
         guard clampedSrc.width >= 16, clampedSrc.height >= 16 else {
@@ -962,8 +933,7 @@ final class CaptureFlashEffect {
             height: targetScreenRect.height
         )
 
-        // Cap initial flying card size so fullscreen captures still look nimble and silky
-        let maxFlightW: CGFloat = min(localStart.width, 460)
+        let maxFlightW: CGFloat = min(localStart.width, 440)
         let aspect = localStart.width / max(1, localStart.height)
         let startW = maxFlightW
         let startH = max(48, min(localStart.height, startW / max(0.3, aspect)))
@@ -975,23 +945,23 @@ final class CaptureFlashEffect {
         flyLayer.contents = tiny
         flyLayer.contentsGravity = .resizeAspectFill
         flyLayer.masksToBounds = true
-        flyLayer.cornerRadius = 10
-        flyLayer.borderWidth = 1.6
-        flyLayer.borderColor = NSColor.white.withAlphaComponent(0.75).cgColor
+        flyLayer.cornerRadius = 8
+        flyLayer.borderWidth = 1.0
+        flyLayer.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
         flyLayer.shadowColor = NSColor.black.cgColor
-        flyLayer.shadowOpacity = 0.45
-        flyLayer.shadowRadius = 16
-        flyLayer.shadowOffset = CGSize(width: 0, height: -6)
+        flyLayer.shadowOpacity = 0.40
+        flyLayer.shadowRadius = 14
+        flyLayer.shadowOffset = CGSize(width: 0, height: -5)
         canvas.layer?.addSublayer(flyLayer)
 
         panel.contentView = canvas
         activePanels.append(panel)
         panel.orderFrontRegardless()
 
-        let duration: CFTimeInterval = 0.27
+        let duration: CFTimeInterval = 0.24
         let startCenter = CGPoint(x: localStart.midX, y: localStart.midY)
         let endCenter = CGPoint(x: localEnd.midX, y: localEnd.midY)
-        let arcPeakY = min(flightBounds.height - 20, max(startCenter.y, endCenter.y) + 52)
+        let arcPeakY = min(flightBounds.height - 20, max(startCenter.y, endCenter.y) + 42)
         let control = CGPoint(x: (startCenter.x + endCenter.x) * 0.5, y: arcPeakY)
 
         let path = CGMutablePath()

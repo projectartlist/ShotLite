@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import ImageIO
 import Testing
 @testable import ShotLiteCore
 
@@ -701,5 +702,315 @@ struct ShotLiteCoreTests {
         #expect(L10n.percent(85) == "%85")
         #expect(BeautifyPreset.adaptive.displayName == "Akıllı")
         #expect(BeautifyFrameStyle.glassBezel.displayName == "Cam")
+    }
+
+    @Test("PIIRedactor detects emails, API keys, JWTs, Luhn cards, and .env secrets while ignoring placeholders")
+    func piiRedactorDetectionAndRedaction() throws {
+        let line1 = OCRLineBox(
+            text: "Contact dev@shotlite.app or API_KEY=sk-proj-1234567890abcdefghij",
+            x: 0.05, y: 0.80, w: 0.85, h: 0.06,
+            tokens: [
+                OCRTokenBox(text: "Contact", startOffset: 0, endOffset: 7, x: 0.05, y: 0.80, w: 0.10, h: 0.06),
+                OCRTokenBox(text: "dev@shotlite.app", startOffset: 8, endOffset: 24, x: 0.16, y: 0.80, w: 0.22, h: 0.06),
+                OCRTokenBox(text: "or", startOffset: 25, endOffset: 27, x: 0.39, y: 0.80, w: 0.04, h: 0.06),
+                OCRTokenBox(text: "API_KEY=sk-proj-1234567890abcdefghij", startOffset: 28, endOffset: 64, x: 0.44, y: 0.80, w: 0.46, h: 0.06),
+            ]
+        )
+        let line2 = OCRLineBox(
+            text: "Card 4532 0151 1283 0366 and invalid 1234 5678 9012 3456",
+            x: 0.05, y: 0.60, w: 0.85, h: 0.06
+        )
+        let line3 = OCRLineBox(
+            text: "API_KEY=your_api_key_here normal text",
+            x: 0.05, y: 0.40, w: 0.80, h: 0.06
+        )
+
+        let matches = PIIRedactor.detectSensitiveRegions(in: [line1, line2, line3])
+        #expect(matches.contains(where: { $0.category == .email && $0.matchedText == "dev@shotlite.app" }))
+        #expect(matches.contains(where: { $0.category == .apiKey && $0.matchedText.hasPrefix("sk-proj-") }))
+        #expect(matches.contains(where: { $0.category == .creditCard && $0.matchedText.contains("4532") }))
+        // Invalid Luhn and placeholder secret must NOT trigger false positives
+        #expect(!matches.contains(where: { $0.matchedText.contains("1234 5678") }))
+        #expect(!matches.contains(where: { $0.matchedText.contains("your_api_key") }))
+
+        let base = try makeQuadrantTestImage(width: 200, height: 120)
+        let redacted = try #require(PIIRedactor.redact(image: base, matches: matches))
+        #expect(redacted.width == 200 && redacted.height == 120)
+
+        let anns = PIIRedactor.toOverlayAnnotations(matches: matches, selectionRect: CGRect(x: 10, y: 20, width: 200, height: 120))
+        #expect(anns.count == matches.count)
+        #expect(anns.allSatisfy { item in
+            if case .blur = item { return true }
+            return false
+        })
+    }
+
+    @Test("PixelRuler measures exact edge-to-edge spans on bordered UI boxes")
+    func pixelRulerEdgeMeasurement() throws {
+        // 200x160 dark canvas with a bright white 80x40 inner rectangle at x:[60..139], y:[50..89]
+        let w = 200, h = 160
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.setFillColor(CGColor(colorSpace: cs, components: [0.1, 0.1, 0.1, 1])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+        ctx.setFillColor(CGColor(colorSpace: cs, components: [0.95, 0.95, 0.95, 1])!)
+        // CGContext bottom-left origin: top-left y:[50..90) => bottom-left y:[70..110)
+        ctx.fill(CGRect(x: 60, y: h - 90, width: 80, height: 40))
+        let img = try #require(ctx.makeImage())
+
+        let sampler = FastPixelSampler(image: img)
+        let m = try #require(PixelRuler.measure(in: sampler, pixelX: 100, pixelY: 70, scaleFactor: 2.0))
+        #expect(m.leftX == 60 && m.rightX == 139)
+        #expect(m.topY == 50 && m.bottomY == 89)
+        #expect(m.widthPx == 80 && m.heightPx == 40)
+        #expect(m.widthPt == 40 && m.heightPt == 20)
+    }
+
+    @Test("ScrollStitcher registers vertical scroll offsets and stitches full-height image cleanly")
+    func scrollStitcherRegistersAndStitches() throws {
+        // Build a synthetic 160x480 tall textured page with distinct horizontal colored bars every 16px
+        let pageW = 160, pageH = 480
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+        let ctx = try #require(CGContext(
+            data: nil, width: pageW, height: pageH, bitsPerComponent: 8, bytesPerRow: pageW * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        for band in 0..<(pageH / 16) {
+            let r = CGFloat((band * 53 + 29) % 230) / 255.0
+            let g = CGFloat((band * 97 + 61) % 230) / 255.0
+            let b = CGFloat((band * 131 + 19) % 230) / 255.0
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [r, g, b, 1])!)
+            let yBottom = pageH - (band + 1) * 16
+            ctx.fill(CGRect(x: 0, y: yBottom, width: pageW, height: 16))
+            // Add high-frequency horizontal pattern inside each bar
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [1 - r, 1 - g, 1 - b, 1])!)
+            ctx.fill(CGRect(x: CGFloat((band * 17) % 100) + 20, y: CGFloat(yBottom + 4), width: 32, height: 8))
+        }
+        let fullPage = try #require(ctx.makeImage())
+
+        let viewportH = 240
+        let frame1 = try #require(fullPage.cropping(to: CGRect(x: 0, y: 0, width: pageW, height: viewportH)))
+        let frame2 = try #require(fullPage.cropping(to: CGRect(x: 0, y: 80, width: pageW, height: viewportH)))
+        let frame3 = try #require(fullPage.cropping(to: CGRect(x: 0, y: 160, width: pageW, height: viewportH)))
+
+        let stitcher = ScrollStitcher()
+        let s1 = stitcher.append(frame: frame1)
+        #expect(s1 == .firstFrame(totalHeight: 240))
+
+        // Duplicate frame -> unchanged
+        let sDup = stitcher.append(frame: frame1)
+        #expect(sDup == .unchanged)
+
+        let s2 = stitcher.append(frame: frame2)
+        if case .stitched(let dy2, let h2) = s2 {
+            #expect(abs(dy2 - 80) <= 2)
+            #expect(abs(h2 - 320) <= 2)
+        } else {
+            Issue.record("Expected stitched frame2, got \(s2)")
+        }
+
+        let s3 = stitcher.append(frame: frame3)
+        if case .stitched(let dy3, let h3) = s3 {
+            #expect(abs(dy3 - 80) <= 2)
+            #expect(abs(h3 - 400) <= 4)
+        } else {
+            Issue.record("Expected stitched frame3, got \(s3)")
+        }
+
+        let stitched = try #require(stitcher.buildStitchedImage())
+        #expect(stitched.width == pageW)
+        #expect(abs(stitched.height - 400) <= 4)
+    }
+
+    @Test("ImageDiffEngine detects changed pixels and renders Before/After presentation card")
+    func imageDiffEngineAndBeforeAfterCard() throws {
+        let w = 120, h = 80
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+
+        func makeBox(highlight: Bool) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0.15, 0.15, 0.17, 1])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
+            if highlight {
+                ctx.setFillColor(CGColor(colorSpace: cs, components: [0.95, 0.95, 0.95, 1])!)
+                ctx.fill(CGRect(x: 20, y: 20, width: 30, height: 20)) // 600 changed pixels
+            }
+            return try #require(ctx.makeImage())
+        }
+
+        let before = try makeBox(highlight: false)
+        let after = try makeBox(highlight: true)
+
+        let sameDiff = try #require(ImageDiffEngine.computeDiff(before: before, after: before))
+        #expect(sameDiff.changedPixelCount == 0)
+
+        let realDiff = try #require(ImageDiffEngine.computeDiff(before: before, after: after))
+        #expect(realDiff.changedPixelCount == 600)
+        #expect(realDiff.diffImage.width == w && realDiff.diffImage.height == h)
+        // Changed pixel inside (20..50, bottom-left 20..40 => top-left y 40..60) should glow vermilion (high R)
+        let hot = try #require(PixelSampler.sampleColor(in: realDiff.diffImage, pixelX: 35, pixelY: 50))
+        #expect(hot.r > 200 && hot.g < 120)
+
+        let card = try #require(ImageDiffEngine.renderBeforeAfterCard(before: before, after: after))
+        #expect(card.width > w * 2 && card.height > h)
+    }
+
+    @Test("ImageDiffEngine auto-aligns ±10px shifted UI captures and preserves aspect ratio on mixed sizes")
+    func imageDiffEngineAutoAlignmentAndMixedAspect() throws {
+        let w = 140, h = 100
+        let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+
+        func makeShiftedCard(dx: Int, dy: Int, width: Int = w, height: Int = h) throws -> CGImage {
+            let ctx = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0.09, 0.09, 0.11, 1])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            // Crisp UI card with internal accent bar shifted by (dx, dy) in top-left coords
+            let cardX = 28 + dx
+            let cardTopY = 24 + dy
+            let cardBottomY = height - (cardTopY + 48)
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0.92, 0.92, 0.94, 1])!)
+            ctx.fill(CGRect(x: cardX, y: cardBottomY, width: 76, height: 48))
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0.20, 0.55, 0.95, 1])!)
+            ctx.fill(CGRect(x: cardX + 8, y: cardBottomY + 12, width: 42, height: 14))
+            return try #require(ctx.makeImage())
+        }
+
+        let before = try makeShiftedCard(dx: 0, dy: 0)
+        // Same UI card captured 5px right and 4px down in a 2nd manual selection
+        let shiftedAfter = try makeShiftedCard(dx: 5, dy: 4)
+
+        let aligned = try #require(ImageDiffEngine.computeDiff(before: before, after: shiftedAfter))
+        #expect(aligned.alignmentDX != 0 || aligned.alignmentDY != 0)
+        // Without auto-alignment, thousands of border pixels would mismatch; aligned diff should be ~0%
+        #expect(aligned.changedPercent < 0.5)
+
+        // Mixed aspect ratios (140x100 vs 200x150) compare cleanly without crashing or stretching
+        let widerAfter = try makeShiftedCard(dx: 0, dy: 0, width: 200, height: 150)
+        let mixed = try #require(ImageDiffEngine.computeDiff(before: before, after: widerAfter))
+        #expect(mixed.diffImage.width == 200 && mixed.diffImage.height == 150)
+        #expect(mixed.normalizedBeforeImage.width == 200 && mixed.normalizedBeforeImage.height == 150)
+        #expect(mixed.alignedAfterImage.width == 200 && mixed.alignedAfterImage.height == 150)
+    }
+
+    @Test("FastPixelSampler.sampleLumaRow matches per-pixel ITU-R BT.601 luma")
+    func fastPixelSamplerLumaRowEquivalence() throws {
+        let img = try makeQuadrantTestImage(width: 128, height: 64)
+        let sampler = FastPixelSampler(image: img)
+        let count = 32
+        var rowBuf = [UInt8](repeating: 0, count: count)
+        rowBuf.withUnsafeMutableBufferPointer { buf in
+            sampler.sampleLumaRow(pixelY: 20, xStart: 4, strideX: 3, count: count, into: buf, dstOffset: 0)
+        }
+
+        for i in 0..<count {
+            let x = 4 + i * 3
+            let c = try #require(sampler.sampleColor(pixelX: x, pixelY: 20))
+            let expected = UInt8((Int(c.r) * 77 + Int(c.g) * 150 + Int(c.b) * 29) >> 8)
+            #expect(rowBuf[i] == expected)
+        }
+    }
+
+    @Test("Zero-copy decodeRawBGRA retains buffer safely and encodeAnimatedGIF produces valid GIF89a")
+    func zeroCopyRawBGRADecodeAndAnimatedGIF() throws {
+        let frame1 = try makeQuadrantTestImage(width: 96, height: 64)
+        var decodedOutlivingData: CGImage?
+        do {
+            let raw = try #require(ImageEncoder.encodeRawBGRA(frame1))
+            decodedOutlivingData = ImageEncoder.decodeRawBGRA(raw)
+        }
+        let surviving = try #require(decodedOutlivingData)
+        #expect(surviving.width == 96 && surviving.height == 64)
+        let topLeft = try #require(PixelSampler.sampleColor(in: surviving, pixelX: 10, pixelY: 10))
+        #expect(topLeft.r > 200 && topLeft.g < 40)
+
+        let frame2 = try makeQuadrantTestImage(width: 96, height: 64)
+        let gifData = try #require(ImageEncoder.encodeAnimatedGIF(
+            frames: [frame1, frame2],
+            frameDuration: 1.0 / 15.0,
+            maxDimension: 120
+        ))
+        #expect(gifData.count > 64)
+        let header = String(decoding: gifData.prefix(6), as: UTF8.self)
+        #expect(header == "GIF89a")
+        let gifSource = try #require(CGImageSourceCreateWithData(gifData as CFData, nil))
+        #expect(CGImageSourceGetCount(gifSource) == 2)
+    }
+
+    @Test("BeautifyPreset.Palette equality checks all three ambient orbs")
+    func beautifyPaletteOrbEquality() {
+        let base = BeautifyPreset.obsidian.staticPalette
+        var modified = BeautifyPreset.Palette(
+            baseStart: base.baseStart,
+            baseEnd: base.baseEnd,
+            orb1: base.orb1,
+            orb2: base.orb2,
+            orb3: (0.99, 0.11, 0.22, 0.30),
+            isLightSurface: base.isLightSurface
+        )
+        #expect(base != modified)
+        modified = BeautifyPreset.Palette(
+            baseStart: base.baseStart,
+            baseEnd: base.baseEnd,
+            orb1: base.orb1,
+            orb2: base.orb2,
+            orb3: base.orb3,
+            isLightSurface: base.isLightSurface
+        )
+        #expect(base == modified)
+    }
+
+    @Test("FastPixelSampler.sampleLumaRow clamps negative xStart and out-of-range coordinates identically to sampleColor")
+    func fastPixelSamplerNegativeXStartAndBoundsSafety() throws {
+        let img = try makeQuadrantTestImage(width: 64, height: 48)
+        let sampler = FastPixelSampler(image: img)
+        let count = 12
+        var rowBuf = [UInt8](repeating: 0, count: count)
+        rowBuf.withUnsafeMutableBufferPointer { buf in
+            sampler.sampleLumaRow(pixelY: 10, xStart: -6, strideX: 3, count: count, into: buf, dstOffset: 0)
+        }
+
+        for i in 0..<count {
+            let clampedX = max(0, min(63, -6 + i * 3))
+            let c = try #require(sampler.sampleColor(pixelX: clampedX, pixelY: 10))
+            let expected = UInt8((Int(c.r) * 77 + Int(c.g) * 150 + Int(c.b) * 29) >> 8)
+            #expect(rowBuf[i] == expected)
+        }
+
+        // Destination buffer shorter than dstOffset + count must fail-closed without trapping or partial corruption
+        var tinyBuf = [UInt8](repeating: 0xAA, count: 4)
+        tinyBuf.withUnsafeMutableBufferPointer { buf in
+            sampler.sampleLumaRow(pixelY: 10, xStart: 0, strideX: 2, count: 20, into: buf, dstOffset: 2)
+        }
+        #expect(tinyBuf == [0xAA, 0xAA, 0xAA, 0xAA])
+
+        // Exact-fit tail write (dstOffset=2, count=2 into 4-byte buffer) writes cleanly
+        tinyBuf.withUnsafeMutableBufferPointer { buf in
+            sampler.sampleLumaRow(pixelY: 10, xStart: 0, strideX: 2, count: 2, into: buf, dstOffset: 2)
+        }
+        #expect(tinyBuf[0] == 0xAA && tinyBuf[1] == 0xAA)
+        #expect(tinyBuf[2] != 0xAA && tinyBuf[3] != 0xAA)
+    }
+
+    @Test("ImageEncoder.decodeRawBGRA rejects crafted integer-overflow SLRW headers safely")
+    func decodeRawBGRAOverflowHeaderRejected() {
+        var malicious = Data([0x53, 0x4C, 0x52, 0x57]) // "SLRW"
+        var widthLE = UInt32(1024).littleEndian
+        var heightLE = UInt32.max.littleEndian
+        var bprLE = UInt32.max.littleEndian
+        withUnsafeBytes(of: &widthLE) { malicious.append(contentsOf: $0) }
+        withUnsafeBytes(of: &heightLE) { malicious.append(contentsOf: $0) }
+        withUnsafeBytes(of: &bprLE) { malicious.append(contentsOf: $0) }
+        malicious.append(Data(repeating: 0, count: 64))
+
+        #expect(ImageEncoder.decodeRawBGRA(malicious) == nil)
     }
 }

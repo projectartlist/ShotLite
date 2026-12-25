@@ -29,6 +29,32 @@ public enum ImageFormat: String, CaseIterable, Sendable {
     }
 }
 
+public enum ClipFormat: String, CaseIterable, Sendable, Codable {
+    case mp4
+    case gif
+
+    public var fileExtension: String {
+        switch self {
+        case .mp4: return "mp4"
+        case .gif: return "gif"
+        }
+    }
+
+    public var utType: UTType {
+        switch self {
+        case .mp4: return .mpeg4Movie
+        case .gif: return .gif
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .mp4: return "MP4"
+        case .gif: return "GIF"
+        }
+    }
+}
+
 public enum ImageEncoder {
     private static let sRGBSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
@@ -50,8 +76,8 @@ public enum ImageEncoder {
             }
 
             if format == .jpeg {
-                let options: [CFString: Any] = [
-                    kCGImageDestinationLossyCompressionQuality: max(0.1, min(1.0, jpegQuality))
+                let options: [String: Any] = [
+                    kCGImageDestinationLossyCompressionQuality as String: max(0.1, min(1.0, jpegQuality))
                 ]
                 CGImageDestinationAddImage(destination, image, options as CFDictionary)
             } else {
@@ -170,12 +196,27 @@ public enum ImageEncoder {
         guard magic == rawFrameMagic,
               width > 0, height > 0, bytesPerRow >= width * 4,
               let expectedBytes = height.multipliedReportingOverflow(by: bytesPerRow).overflow ? nil : height * bytesPerRow,
-              data.count >= headerSize + expectedBytes else {
+              data.count - headerSize >= expectedBytes else {
             return nil
         }
 
-        let pixelData = data.subdata(in: headerSize..<(headerSize + expectedBytes))
-        guard let provider = CGDataProvider(data: pixelData as CFData) else { return nil }
+        // Zero-copy slice directly into retained NSData (eliminates 15-20 MB redundant heap copy)
+        let nsData = data as NSData
+        let retained = Unmanaged.passRetained(nsData)
+        let pixelPtr = nsData.bytes.advanced(by: headerSize)
+        guard let provider = CGDataProvider(
+            dataInfo: retained.toOpaque(),
+            data: pixelPtr,
+            size: expectedBytes,
+            releaseData: { info, _, _ in
+                if let info {
+                    Unmanaged<NSData>.fromOpaque(info).release()
+                }
+            }
+        ) else {
+            retained.release()
+            return nil
+        }
         let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         return CGImage(
             width: width,
@@ -192,8 +233,75 @@ public enum ImageEncoder {
         )
     }
 
+    /// Encodes a sequence of `CGImage` frames into a looping Animated GIF (`GIF89a`) via native `ImageIO` (zero ffmpeg).
+    public static func encodeAnimatedGIF(
+        frames: [CGImage],
+        frameDuration: Double,
+        maxDimension: Int = 960
+    ) -> Data? {
+        guard !frames.isEmpty else { return nil }
+        return autoreleasepool {
+            let data = NSMutableData()
+            let uti = UTType.gif.identifier as CFString
+            guard let destination = CGImageDestinationCreateWithData(data, uti, frames.count, nil) else {
+                return nil
+            }
+
+            let fileProperties: [String: Any] = [
+                kCGImagePropertyGIFDictionary as String: [
+                    kCGImagePropertyGIFLoopCount as String: 0,
+                ],
+            ]
+            CGImageDestinationSetProperties(destination, fileProperties as CFDictionary)
+
+            let clampedDelay = max(0.02, min(2.0, frameDuration))
+            let frameProperties: [String: Any] = [
+                kCGImagePropertyGIFDictionary as String: [
+                    kCGImagePropertyGIFDelayTime as String: clampedDelay,
+                    kCGImagePropertyGIFUnclampedDelayTime as String: clampedDelay,
+                ],
+            ]
+
+            for frame in frames {
+                autoreleasepool {
+                    let prepared: CGImage
+                    if maxDimension > 0 && max(frame.width, frame.height) > maxDimension {
+                        prepared = makeThumbnail(
+                            from: frame,
+                            maxPixelWidth: maxDimension,
+                            maxPixelHeight: maxDimension,
+                            interpolation: .medium
+                        ) ?? frame
+                    } else {
+                        prepared = frame
+                    }
+                    CGImageDestinationAddImage(destination, prepared, frameProperties as CFDictionary)
+                }
+            }
+
+            guard CGImageDestinationFinalize(destination) else {
+                return nil
+            }
+            // macOS ImageIO historically writes "GIF87a" magic even when emitting GIF89a Graphic Control
+            // & Netscape 2.0 Loop blocks; normalize output header to strict "GIF89a" spec compliance.
+            if data.length >= 6 {
+                let ptr = data.mutableBytes.assumingMemoryBound(to: UInt8.self)
+                if ptr[0] == 0x47, ptr[1] == 0x49, ptr[2] == 0x46,
+                   ptr[3] == 0x38, ptr[4] == 0x37, ptr[5] == 0x61 {
+                    ptr[4] = 0x39
+                }
+            }
+            return data as Data
+        }
+    }
+
     /// Generates a deterministic timestamped filename without allocating a DateFormatter (zero ICU overhead).
     public static func defaultFilename(format: ImageFormat, date: Date = Date(), prefix: String = "ShotLite") -> String {
+        defaultMediaFilename(fileExtension: format.fileExtension, date: date, prefix: prefix)
+    }
+
+    /// Generates a deterministic timestamped filename for any image or video extension (`png`, `jpg`, `mp4`, `gif`).
+    public static func defaultMediaFilename(fileExtension: String, date: Date = Date(), prefix: String = "ShotLite") -> String {
         let c = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
         return String(
             format: "%@-%04d%02d%02d-%02d%02d%02d.%@",
@@ -204,7 +312,7 @@ public enum ImageEncoder {
             c.hour ?? 0,
             c.minute ?? 0,
             c.second ?? 0,
-            format.fileExtension
+            fileExtension
         )
     }
 

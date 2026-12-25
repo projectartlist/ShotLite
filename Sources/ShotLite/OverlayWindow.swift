@@ -3,14 +3,28 @@ import CoreGraphics
 import QuartzCore
 import ShotLiteCore
 
-enum OverlayMode {
+enum OverlayMode: Equatable {
     case capture
     case windowCapture
     case ocrOnly
     case eyedropper
+    case ruler
+    case scrollSelect
+    case beforeAfterSelect
+    case beforeAfterSelectSecond(CGSize)
+    case clipSelect
 
     var isInteractiveCapture: Bool {
         self == .capture || self == .windowCapture
+    }
+
+    var supportsWindowPickToggle: Bool {
+        switch self {
+        case .capture, .windowCapture, .clipSelect, .beforeAfterSelect, .beforeAfterSelectSecond:
+            return true
+        default:
+            return false
+        }
     }
 }
 
@@ -18,10 +32,15 @@ enum OverlayAction {
     case copy(CGImage, CGRect, NSScreen)
     case quickSave(CGImage, CGRect, NSScreen)
     case saveAs(CGImage, NSScreen)
-    case pin(CGImage, CGSize, NSScreen)
+    case pin(CGImage, CGSize, CGRect?, NSScreen)
     case beautify(CGImage, CGRect, NSScreen)
     case ocr(CGImage, NSScreen)
     case copyColor(SampledColor, NSScreen)
+    case scrollRegion(CGRect, NSScreen)
+    case beforeAfterStart(CGImage, CGRect, NSScreen)
+    case beforeAfterSecond(CGImage, CGRect, NSScreen)
+    case clipRegion(CGRect, NSScreen)
+    case copyRulerMeasurement(String, NSScreen)
     case cancel
 }
 
@@ -181,23 +200,20 @@ private final class ColorSwatchControl: NSView {
     }
 
     private func updateVisuals(animated: Bool) {
-        let scale: CGFloat = isPressed ? 0.84 : (isHovered ? 1.22 : 1.0)
+        let scale: CGFloat = isPressed ? 0.90 : (isHovered ? 1.08 : 1.0)
         let transform = (scale == 1.0)
             ? CATransform3DIdentity
             : Motion.centeredScaleTransform(scale, in: bounds)
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.14 : 0.0)
-        CATransaction.setAnimationTimingFunction(isHovered ? Motion.elasticOut : Motion.snappyOut)
+        CATransaction.setAnimationDuration(animated ? 0.12 : 0.0)
+        CATransaction.setAnimationTimingFunction(Motion.snappyOut)
         layer?.transform = transform
         ringView.layer?.opacity = isSelected ? 1.0 : 0.0
-        dotView.layer?.shadowColor = color.cgColor
-        dotView.layer?.shadowOpacity = isSelected ? 0.72 : (isHovered ? 0.45 : 0.0)
-        dotView.layer?.shadowRadius = isSelected ? 6 : 4
-        dotView.layer?.shadowOffset = .zero
+        dotView.layer?.shadowOpacity = 0.0
         dotView.layer?.borderColor = isSelected
             ? NSColor.black.withAlphaComponent(0.45).cgColor
-            : NSColor.white.withAlphaComponent(isHovered ? 0.72 : 0.30).cgColor
+            : NSColor.white.withAlphaComponent(isHovered ? 0.65 : 0.28).cgColor
         CATransaction.commit()
     }
 
@@ -307,11 +323,11 @@ private final class StrokeSizeControl: NSView {
         let border: CGColor
         let borderW: CGFloat
         if isSelected {
-            bg = NSColor(srgbRed: 0.04, green: 0.52, blue: 1.0, alpha: 0.92).cgColor
-            border = NSColor.white.withAlphaComponent(0.28).cgColor
+            bg = StudioTheme.accent.cgColor
+            border = NSColor.white.withAlphaComponent(0.20).cgColor
             borderW = 0.75
         } else if isHovered {
-            bg = NSColor.white.withAlphaComponent(0.14).cgColor
+            bg = StudioTheme.hover.cgColor
             border = NSColor.clear.cgColor
             borderW = 0
         } else {
@@ -320,14 +336,14 @@ private final class StrokeSizeControl: NSView {
             borderW = 0
         }
 
-        let scale: CGFloat = isPressed ? 0.86 : (isHovered ? 1.12 : 1.0)
+        let scale: CGFloat = isPressed ? 0.92 : (isHovered ? 1.05 : 1.0)
         let transform = (scale == 1.0)
             ? CATransform3DIdentity
             : Motion.centeredScaleTransform(scale, in: bounds)
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.14 : 0.0)
-        CATransaction.setAnimationTimingFunction(isHovered ? Motion.elasticOut : Motion.snappyOut)
+        CATransaction.setAnimationDuration(animated ? 0.12 : 0.0)
+        CATransaction.setAnimationTimingFunction(Motion.snappyOut)
         layer?.backgroundColor = bg
         layer?.borderColor = border
         layer?.borderWidth = borderW
@@ -528,6 +544,7 @@ private final class StyleSubBar: GlassDockContainer {
 @MainActor
 private final class FloatingActionBar: GlassDockContainer {
     var onToolSelected: ((AnnotationTool) -> Void)?
+    var onAutoRedact: (() -> Void)?
     var onUndo: (() -> Void)?
     var onRedo: (() -> Void)?
     var onBeautify: (() -> Void)?
@@ -540,6 +557,7 @@ private final class FloatingActionBar: GlassDockContainer {
 
     private var toolButtons: [AnnotationTool: GlassIconButton] = [:]
     private var iconButtons: [GlassIconButton] = []
+    private var autoRedactButton: GlassIconButton?
     private var undoButton: GlassIconButton?
     private var redoButton: GlassIconButton?
     private var copyButton: GlassPrimaryButton?
@@ -586,6 +604,20 @@ private final class FloatingActionBar: GlassDockContainer {
             iconButtons.append(btn)
             views.append(btn)
         }
+
+        let autoRedactBtn = GlassIconButton(
+            symbol: "lock.shield",
+            tooltip: L10n.text(en: "Auto-Redact PII & Secrets (R)", tr: "Hassas Verileri Otomatik Sansürle (R)"),
+            size: 28,
+            iconPointSize: 13,
+            iconBox: 17,
+            cornerRadius: 7.5
+        ) { [weak self] in
+            self?.onAutoRedact?()
+        }
+        autoRedactButton = autoRedactBtn
+        iconButtons.append(autoRedactBtn)
+        views.append(autoRedactBtn)
 
         views.append(GlassDivider())
 
@@ -667,8 +699,13 @@ private final class FloatingActionBar: GlassDockContainer {
         redoButton?.isEnabled = canRedo
     }
 
+    func setAutoRedacting(_ busy: Bool) {
+        autoRedactButton?.isEnabled = !busy
+    }
+
     func teardown() {
         onToolSelected = nil
+        onAutoRedact = nil
         onUndo = nil
         onRedo = nil
         onBeautify = nil
@@ -711,17 +748,17 @@ private final class OverlayLoupeView: NSView {
     }()
 
     private static let shadowColor = NSColor.black.withAlphaComponent(0.55).cgColor
-    private static let bgColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.94).cgColor
+    private static let bgColor = StudioTheme.hudSurface.cgColor
     private static let gridColor = NSColor.white.withAlphaComponent(0.10).cgColor
     private static let reticleDark = NSColor.black.withAlphaComponent(0.75).cgColor
-    private static let reticleCyan = NSColor(srgbRed: 0.22, green: 0.86, blue: 1.0, alpha: 1.0).cgColor
-    private static let reticleCoral = NSColor(srgbRed: 1.0, green: 0.30, blue: 0.45, alpha: 1.0).cgColor
-    private static let bezelColor = NSColor.white.withAlphaComponent(0.36).cgColor
-    private static let swatchBorderColor = NSColor.white.withAlphaComponent(0.78).cgColor
-    private static let keycapFillColor = NSColor.white.withAlphaComponent(0.16).cgColor
-    private static let outerRingCyan = NSColor(srgbRed: 0.34, green: 0.84, blue: 1.0, alpha: 0.55).cgColor
-    private static let outerRingCoral = NSColor(srgbRed: 1.0, green: 0.38, blue: 0.56, alpha: 0.65).cgColor
-    private static let innerRimWhite = NSColor.white.withAlphaComponent(0.72).cgColor
+    private static let reticleCyan = StudioTheme.accent.cgColor
+    private static let reticleCoral = StudioTheme.vermilion.cgColor
+    private static let bezelColor = StudioTheme.hairlineStrong.cgColor
+    private static let swatchBorderColor = NSColor.white.withAlphaComponent(0.72).cgColor
+    private static let keycapFillColor = NSColor.white.withAlphaComponent(0.14).cgColor
+    private static let outerRingCyan = StudioTheme.hairlineHover.cgColor
+    private static let outerRingCoral = StudioTheme.vermilion.withAlphaComponent(0.72).cgColor
+    private static let innerRimWhite = NSColor.white.withAlphaComponent(0.50).cgColor
     private static let hexAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
         .foregroundColor: NSColor.white.withAlphaComponent(0.96),
@@ -960,12 +997,12 @@ private final class OverlayLoupeView: NSView {
 private final class OverlayDimensionBadgeView: NSView {
     private static let shadowPad: CGFloat = 14
     private static let shadowColor = NSColor.black.withAlphaComponent(0.46).cgColor
-    private static let bgColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.84).cgColor
-    private static let borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-    private static let swatchBorderColor = NSColor.white.withAlphaComponent(0.78).cgColor
+    private static let bgColor = StudioTheme.hudSurface.cgColor
+    private static let borderColor = StudioTheme.hairlineStrong.cgColor
+    private static let swatchBorderColor = NSColor.white.withAlphaComponent(0.72).cgColor
     private static let ocrBadgeAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 11, weight: .bold),
-        .foregroundColor: NSColor(srgbRed: 0.25, green: 0.86, blue: 1.0, alpha: 1.0),
+        .foregroundColor: StudioTheme.accent,
     ]
     private static let dimNumAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold),
@@ -1124,8 +1161,8 @@ private final class OverlayDimensionBadgeView: NSView {
 private final class OverlayHintPillView: NSView {
     private static let shadowPad: CGFloat = 18
     private static let shadowColor = NSColor.black.withAlphaComponent(0.46).cgColor
-    private static let bgColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.84).cgColor
-    private static let borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+    private static let bgColor = StudioTheme.hudSurface.cgColor
+    private static let borderColor = StudioTheme.hairlineStrong.cgColor
     private static let hintPillAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
         .foregroundColor: NSColor.white.withAlphaComponent(0.95),
@@ -1209,9 +1246,9 @@ private final class OverlayHintPillView: NSView {
 private final class OverlayWindowBadgeView: NSView {
     private static let shadowPad: CGFloat = 18
     private static let shadowColor = NSColor.black.withAlphaComponent(0.46).cgColor
-    private static let bgColor = NSColor(srgbRed: 0.08, green: 0.09, blue: 0.11, alpha: 0.84).cgColor
-    private static let accentColor = NSColor(srgbRed: 0.30, green: 0.84, blue: 1.0, alpha: 1.0)
-    private static let accentBorderColor = NSColor(srgbRed: 0.30, green: 0.84, blue: 1.0, alpha: 0.55).cgColor
+    private static let bgColor = StudioTheme.hudSurface.cgColor
+    private static let accentColor = StudioTheme.accent
+    private static let accentBorderColor = StudioTheme.hairlineStrong.cgColor
     private static let windowLabelAttrs: [NSAttributedString.Key: Any] = [
         .font: NSFont.systemFont(ofSize: 12, weight: .semibold),
         .foregroundColor: NSColor.white.withAlphaComponent(0.96),
@@ -1312,6 +1349,107 @@ private final class OverlayWindowBadgeView: NSView {
 
         attributed.draw(at: CGPoint(
             x: pillRect.minX + 26,
+            y: pillRect.minY + (pillRect.height - textSize.height) / 2
+        ))
+    }
+}
+
+/// Compact Neutral Carbon HUD pill showing live Screen Ruler `W × H pt` & pixel dimensions.
+@MainActor
+private final class OverlayRulerBadgeView: NSView {
+    private static let shadowPad: CGFloat = 14
+    private static let shadowColor = NSColor.black.withAlphaComponent(0.48).cgColor
+    private static let bgColor = StudioTheme.hudSurface.cgColor
+    private static let borderColor = StudioTheme.hairlineStrong.cgColor
+    private static let primaryAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
+        .foregroundColor: StudioTheme.textPrimary,
+    ]
+    private static let secondaryAttrs: [NSAttributedString.Key: Any] = [
+        .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .medium),
+        .foregroundColor: StudioTheme.textSecondary,
+    ]
+
+    private var attributed: NSAttributedString?
+    private var textSize: CGSize = .zero
+    private var pillSize: CGSize = .zero
+    private var lastKey: String = ""
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.isOpaque = false
+        layer?.backgroundColor = NSColor.clear.cgColor
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func update(measurement: RulerMeasurement, near cursor: CGPoint, in containerBounds: CGRect) {
+        let key = "\(measurement.widthPt)x\(measurement.heightPt)-\(measurement.widthPx)x\(measurement.heightPx)"
+        let changed = (key != lastKey)
+        if changed {
+            lastKey = key
+            let attr = NSMutableAttributedString()
+            attr.append(NSAttributedString(string: "\(measurement.widthPt) × \(measurement.heightPt) pt", attributes: Self.primaryAttrs))
+            attr.append(NSAttributedString(string: "  ·  \(measurement.widthPx)×\(measurement.heightPx) px", attributes: Self.secondaryAttrs))
+            let tSize = attr.size()
+            self.attributed = attr
+            self.textSize = tSize
+            self.pillSize = CGSize(width: ceil(tSize.width) + 22, height: ceil(tSize.height) + 12)
+        }
+
+        let offset: CGFloat = 18
+        var x = cursor.x + offset
+        var y = cursor.y + offset
+        if x + pillSize.width > containerBounds.maxX - 10 {
+            x = cursor.x - pillSize.width - offset
+        }
+        if y + pillSize.height > containerBounds.maxY - 10 {
+            y = cursor.y - pillSize.height - offset
+        }
+        x = max(containerBounds.minX + 10, min(containerBounds.maxX - pillSize.width - 10, floor(x)))
+        y = max(containerBounds.minY + 10, min(containerBounds.maxY - pillSize.height - 10, floor(y)))
+
+        let target = CGRect(
+            x: x - Self.shadowPad,
+            y: y - Self.shadowPad,
+            width: pillSize.width + Self.shadowPad * 2,
+            height: pillSize.height + Self.shadowPad * 2
+        )
+        if frame != target {
+            frame = target
+        }
+        isHidden = false
+        if changed { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext, let attributed else { return }
+        let pillRect = CGRect(origin: CGPoint(x: Self.shadowPad, y: Self.shadowPad), size: pillSize)
+        let cgPath = CGPath(roundedRect: pillRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
+
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -3), blur: 10, color: Self.shadowColor)
+        ctx.addPath(cgPath)
+        ctx.setFillColor(Self.bgColor)
+        ctx.fillPath()
+        ctx.restoreGState()
+
+        ctx.saveGState()
+        ctx.addPath(cgPath)
+        ctx.setStrokeColor(Self.borderColor)
+        ctx.setLineWidth(0.75)
+        ctx.strokePath()
+        ctx.restoreGState()
+
+        attributed.draw(at: CGPoint(
+            x: pillRect.minX + 11,
             y: pillRect.minY + (pillRect.height - textSize.height) / 2
         ))
     }
@@ -1637,11 +1775,14 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     private var pixelSampler: FastPixelSampler?
     private weak var screenRef: NSScreen?
 
-    // Smart Window Detection state
+    // Smart Window Detection & Live Screen Ruler state
     private var detectedWindows: [DetectedWindow]
     private var hasLoadedWindows: Bool
     private var onRequestWindows: (() -> [DetectedWindow])?
     private var isWindowPickMode: Bool
+    private var isRulerMode: Bool
+    private var latestRulerMeasurement: RulerMeasurement?
+    private var isAutoRedacting = false
     private var hoveredWindow: DetectedWindow?
     private var windowHighlightLayer: CAShapeLayer?
 
@@ -1660,6 +1801,9 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     // GPU Shape Layers (0 fullscreen CPU backing store!)
     private let scrimLayer = CAShapeLayer()
     private let crosshairLayer = CAShapeLayer()
+    private let stampPreviewLayer = CAShapeLayer()
+    private let rulerHaloLayer = CAShapeLayer()
+    private let rulerLinesLayer = CAShapeLayer()
     private let snapGuideLayer = CAShapeLayer()
     private let selectionHaloLayer = CAShapeLayer()
     private let selectionFrameLayer = CAShapeLayer()
@@ -1673,6 +1817,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     private let dimensionBadgeView = OverlayDimensionBadgeView()
     private let hintPillView = OverlayHintPillView()
     private let windowBadgeView = OverlayWindowBadgeView()
+    private let rulerBadgeView = OverlayRulerBadgeView()
 
     // Annotation state (Red + Medium stroke by default)
     private var activeTool: AnnotationTool = .select
@@ -1715,6 +1860,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         self.hasLoadedWindows = !detectedWindows.isEmpty || (mode == .windowCapture)
         self.onRequestWindows = onRequestWindows
         self.isWindowPickMode = (mode == .windowCapture)
+        self.isRulerMode = (mode == .ruler)
         super.init(frame: frame)
 
         wantsLayer = true
@@ -1754,6 +1900,32 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         crosshairLayer.actions = noActions
         crosshairLayer.isHidden = true
         root.addSublayer(crosshairLayer)
+
+        // 2a. Stamp viewfinder rectangle for 1-click Step 2 Before/After region matching
+        stampPreviewLayer.fillColor = nil
+        stampPreviewLayer.strokeColor = StudioTheme.accent.withAlphaComponent(0.92).cgColor
+        stampPreviewLayer.lineWidth = 1.6
+        stampPreviewLayer.lineDashPattern = [6, 4]
+        stampPreviewLayer.actions = noActions
+        stampPreviewLayer.isHidden = true
+        root.addSublayer(stampPreviewLayer)
+
+        // 2b. 120 FPS Screen Ruler measurement lines (dark contrast halo + crisp vermilion rays)
+        rulerHaloLayer.fillColor = nil
+        rulerHaloLayer.strokeColor = NSColor.black.withAlphaComponent(0.70).cgColor
+        rulerHaloLayer.lineWidth = 3.2
+        rulerHaloLayer.lineCap = .square
+        rulerHaloLayer.actions = noActions
+        rulerHaloLayer.isHidden = true
+        root.addSublayer(rulerHaloLayer)
+
+        rulerLinesLayer.fillColor = nil
+        rulerLinesLayer.strokeColor = StudioTheme.vermilion.cgColor
+        rulerLinesLayer.lineWidth = 1.4
+        rulerLinesLayer.lineCap = .square
+        rulerLinesLayer.actions = noActions
+        rulerLinesLayer.isHidden = true
+        root.addSublayer(rulerLinesLayer)
 
         // 3. Magnetic Figma alignment guides
         snapGuideLayer.fillColor = nil
@@ -1829,6 +2001,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         addSubview(annotationCanvas)
         addSubview(dimensionBadgeView)
         addSubview(windowBadgeView)
+        addSubview(rulerBadgeView)
         addSubview(hintPillView)
         addSubview(loupeView)
     }
@@ -1839,6 +2012,9 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         CATransaction.setDisableActions(true)
         scrimLayer.frame = bounds
         crosshairLayer.frame = bounds
+        stampPreviewLayer.frame = bounds
+        rulerHaloLayer.frame = bounds
+        rulerLinesLayer.frame = bounds
         snapGuideLayer.frame = bounds
         selectionHaloLayer.frame = bounds
         selectionFrameLayer.frame = bounds
@@ -1855,6 +2031,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         let bar = FloatingActionBar()
         bar.isHidden = true
         bar.onToolSelected = { [weak self] tool in self?.toggleTool(tool) }
+        bar.onAutoRedact = { [weak self] in self?.performAutoRedact() }
         bar.onUndo = { [weak self] in self?.performUndo() }
         bar.onRedo = { [weak self] in self?.performRedo() }
         bar.onBeautify = { [weak self] in self?.emit(.beautify) }
@@ -2055,7 +2232,11 @@ final class SelectionView: NSView, NSTextFieldDelegate {
     }
 
     private func toggleWindowPickMode() {
-        guard selectionRect == nil, mode.isInteractiveCapture else { return }
+        guard selectionRect == nil, mode.supportsWindowPickToggle else { return }
+        if isRulerMode {
+            isRulerMode = false
+            hideRulerVisuals()
+        }
         isWindowPickMode.toggle()
         if isWindowPickMode && !hasLoadedWindows {
             detectedWindows = onRequestWindows?() ?? []
@@ -2075,6 +2256,162 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         updatePreSelectionVisuals()
         updateHintPill()
         updateWindowBadge()
+    }
+
+    private func toggleRulerMode() {
+        guard selectionRect == nil, mode.isInteractiveCapture || mode == .ruler else { return }
+        isRulerMode.toggle()
+        if isRulerMode {
+            isWindowPickMode = false
+            hoveredWindow = nil
+            hideWindowHighlightLayer()
+        } else {
+            hideRulerVisuals()
+        }
+        SoundFX.playTick()
+        updateScrimPath()
+        updatePreSelectionVisuals()
+        updateHintPill()
+        updateWindowBadge()
+    }
+
+    private func hideRulerVisuals() {
+        latestRulerMeasurement = nil
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rulerHaloLayer.isHidden = true
+        rulerLinesLayer.isHidden = true
+        CATransaction.commit()
+        rulerBadgeView.isHidden = true
+    }
+
+    private func updateRulerVisuals(at pt: CGPoint) {
+        guard let image = frozenImage,
+              let sampler = pixelSampler,
+              let px = PixelSampler.pixelPoint(
+                  for: pt,
+                  viewSize: bounds.size,
+                  imageWidth: image.width,
+                  imageHeight: image.height
+              ) else {
+            hideRulerVisuals()
+            return
+        }
+
+        let scale = max(1.0, screenRef?.backingScaleFactor ?? window?.backingScaleFactor ?? 2.0)
+        guard let m = PixelRuler.measure(in: sampler, pixelX: px.x, pixelY: px.y, scaleFactor: scale) else {
+            hideRulerVisuals()
+            return
+        }
+        latestRulerMeasurement = m
+
+        let scaleX = bounds.width / max(1, CGFloat(image.width))
+        let scaleY = bounds.height / max(1, CGFloat(image.height))
+
+        let cx = CGFloat(m.cursorX) * scaleX
+        let cy = bounds.height - CGFloat(m.cursorY) * scaleY
+        let leftX = CGFloat(m.leftX) * scaleX
+        let rightX = CGFloat(m.rightX + 1) * scaleX
+        let topY = bounds.height - CGFloat(m.topY) * scaleY
+        let bottomY = bounds.height - CGFloat(m.bottomY + 1) * scaleY
+
+        let tick: CGFloat = 5.0
+        let path = CGMutablePath()
+        // Horizontal span + end ticks
+        path.move(to: CGPoint(x: leftX, y: cy))
+        path.addLine(to: CGPoint(x: rightX, y: cy))
+        path.move(to: CGPoint(x: leftX, y: cy - tick))
+        path.addLine(to: CGPoint(x: leftX, y: cy + tick))
+        path.move(to: CGPoint(x: rightX, y: cy - tick))
+        path.addLine(to: CGPoint(x: rightX, y: cy + tick))
+
+        // Vertical span + end ticks
+        path.move(to: CGPoint(x: cx, y: bottomY))
+        path.addLine(to: CGPoint(x: cx, y: topY))
+        path.move(to: CGPoint(x: cx - tick, y: bottomY))
+        path.addLine(to: CGPoint(x: cx + tick, y: bottomY))
+        path.move(to: CGPoint(x: cx - tick, y: topY))
+        path.addLine(to: CGPoint(x: cx + tick, y: topY))
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        rulerHaloLayer.path = path
+        rulerHaloLayer.isHidden = false
+        rulerLinesLayer.path = path
+        rulerLinesLayer.isHidden = false
+        CATransaction.commit()
+
+        rulerBadgeView.update(measurement: m, near: pt, in: bounds)
+    }
+
+    private func performAutoRedact() {
+        guard !isAutoRedacting,
+              let sel = selectionRect,
+              sel.width >= 8,
+              sel.height >= 8,
+              let image = frozenImage,
+              let screen = screenRef else { return }
+
+        commitTextFieldIfNeeded()
+        guard let crop = AnnotationRenderer.renderAnnotatedCrop(
+            sourceImage: image,
+            selectionRect: sel,
+            viewSize: bounds.size,
+            items: history.items
+        ) else { return }
+
+        isAutoRedacting = true
+        actionBar?.setAutoRedacting(true)
+        SoundFX.playTick()
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isAutoRedacting = false
+                self.actionBar?.setAutoRedacting(false)
+            }
+            do {
+                let lines = try await OCRRunner.recognizeBoxes(from: crop)
+                guard self.frozenImage != nil, let currentSel = self.selectionRect else { return }
+                let matches = PIIRedactor.detectSensitiveRegions(in: lines)
+                if matches.isEmpty {
+                    ToastHUD.shared.show(
+                        message: L10n.text(en: "No sensitive data detected", tr: "Hassas veri bulunamadı"),
+                        symbolName: "checkmark.shield",
+                        accent: .info,
+                        on: screen
+                    )
+                    return
+                }
+                let redactions = PIIRedactor.toOverlayAnnotations(
+                    matches: matches,
+                    selectionRect: currentSel,
+                    tool: .blur
+                )
+                for item in redactions {
+                    self.history.append(item)
+                }
+                self.refreshToolbars(animateActionBar: false, animateStyleBar: false)
+                self.rebuildCommittedAnnotations()
+                SoundFX.playShutter()
+                ToastHUD.shared.show(
+                    message: L10n.text(
+                        en: "Redacted \(matches.count) sensitive item(s) · ⌘Z to undo",
+                        tr: "\(matches.count) hassas veri sansürlendi · ⌘Z ile geri al"
+                    ),
+                    symbolName: "lock.shield.fill",
+                    accent: .success,
+                    on: screen
+                )
+            } catch {
+                ToastHUD.shared.show(
+                    message: error.localizedDescription,
+                    symbolName: "xmark.circle.fill",
+                    accent: .error,
+                    on: screen
+                )
+            }
+        }
     }
 
     private func updateHoveredWindow(at point: CGPoint, animated: Bool) {
@@ -2317,16 +2654,36 @@ final class SelectionView: NSView, NSTextFieldDelegate {
 
     // MARK: - 120 FPS GPU Layer Updates (Zero Fullscreen CPU Draw)
 
+    private func stampRect(centeredAt pt: CGPoint, size: CGSize) -> CGRect {
+        let w = max(16, min(bounds.width, round(size.width)))
+        let h = max(16, min(bounds.height, round(size.height)))
+        let x = max(bounds.minX, min(bounds.maxX - w, round(pt.x - w * 0.5)))
+        let y = max(bounds.minY, min(bounds.maxY - h, round(pt.y - h * 0.5)))
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
     private func updateScrimPath() {
+        if isRulerMode && selectionRect == nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            scrimLayer.isHidden = true
+            CATransaction.commit()
+            return
+        }
         let path = CGMutablePath()
         path.addRect(bounds)
         if let sel = selectionRect, sel.width >= 1, sel.height >= 1 {
             path.addRect(sel)
         } else if isWindowPickMode, let win = hoveredWindow {
             path.addPath(CGPath(roundedRect: win.localRect, cornerWidth: 11, cornerHeight: 11, transform: nil))
+        } else if case .beforeAfterSelectSecond(let refSize) = mode,
+                  let pt = cursorPoint,
+                  bounds.contains(pt) {
+            path.addRect(stampRect(centeredAt: pt, size: refSize))
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        scrimLayer.isHidden = false
         scrimLayer.path = path
         CATransaction.commit()
     }
@@ -2336,16 +2693,36 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             crosshairLayer.isHidden = true
+            stampPreviewLayer.isHidden = true
             CATransaction.commit()
+            hideRulerVisuals()
             loupeView.isHidden = true
             windowBadgeView.isHidden = true
             return
         }
 
+        if isRulerMode {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            crosshairLayer.isHidden = true
+            stampPreviewLayer.isHidden = true
+            CATransaction.commit()
+            loupeView.isHidden = true
+            windowBadgeView.isHidden = true
+            if let pt = cursorPoint, bounds.contains(pt) {
+                updateRulerVisuals(at: pt)
+            } else {
+                hideRulerVisuals()
+            }
+            return
+        }
+        hideRulerVisuals()
+
         if isWindowPickMode {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             crosshairLayer.isHidden = true
+            stampPreviewLayer.isHidden = true
             CATransaction.commit()
             loupeView.isHidden = true
             updateWindowBadge()
@@ -2358,9 +2735,26 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             crosshairLayer.isHidden = true
+            stampPreviewLayer.isHidden = true
             CATransaction.commit()
+            updateScrimPath()
             loupeView.isHidden = true
             return
+        }
+
+        if case .beforeAfterSelectSecond(let refSize) = mode {
+            let sr = stampRect(centeredAt: pt, size: refSize)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            stampPreviewLayer.path = CGPath(roundedRect: sr, cornerWidth: 2, cornerHeight: 2, transform: nil)
+            stampPreviewLayer.isHidden = false
+            CATransaction.commit()
+            updateScrimPath()
+        } else if !stampPreviewLayer.isHidden {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            stampPreviewLayer.isHidden = true
+            CATransaction.commit()
         }
 
         // 1. Update GPU crosshair CAShapeLayer
@@ -2431,6 +2825,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         crosshairLayer.isHidden = true
+        stampPreviewLayer.isHidden = true
         CATransaction.commit()
         loupeView.isHidden = true
         windowBadgeView.isHidden = true
@@ -2599,7 +2994,12 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             return
         }
         let hint: String
-        if isWindowPickMode {
+        if isRulerMode {
+            hint = L10n.text(
+                en: "Screen Ruler: Hover between elements · Click: Copy pt · ⇧Click: Copy px · Esc: Cancel",
+                tr: "Ekran Cetveli: Öğeler arasında gez · Tık: pt kopyala · ⇧Tık: px kopyala · Esc: İptal"
+            )
+        } else if isWindowPickMode {
             hint = L10n.text(
                 en: "Window Capture: Click any window  ·  Space: Area Mode  ·  Esc: Cancel",
                 tr: "Pencere Yakala: Tek tıkla pencereyi seçin  ·  Space: Alan Modu  ·  Esc: İptal"
@@ -2616,10 +3016,35 @@ final class SelectionView: NSView, NSTextFieldDelegate {
                     en: "Color Picker: Click any pixel to copy HEX  ·  Esc: Cancel",
                     tr: "Renk Seçici: Rengi HEX olarak kopyalamak için tıklayın  ·  Esc: İptal"
                 )
+            case .scrollSelect:
+                hint = L10n.text(
+                    en: "Scrolling Capture: Drag over the scrollable area  ·  Esc: Cancel",
+                    tr: "Uzun Sayfa: Kaydırılabilir alanı sürükleyip seçin  ·  Esc: İptal"
+                )
+            case .beforeAfterSelect:
+                hint = L10n.text(
+                    en: "Before / After (1/2): Drag the 1st area  ·  Space: Window  ·  Esc: Cancel",
+                    tr: "Önce / Sonra (1/2): 1. alanı seçin  ·  Space: Pencere  ·  Esc: İptal"
+                )
+            case .beforeAfterSelectSecond:
+                hint = L10n.text(
+                    en: "Before / After (2/2): Click to stamp exact size  ·  Drag custom area  ·  Space: Window  ·  Esc: Back",
+                    tr: "Önce / Sonra (2/2): Tek tıkla aynı boyutta çek  ·  Sürükleyerek özel alan seç  ·  Space: Pencere  ·  Esc: Geri"
+                )
+            case .clipSelect:
+                hint = L10n.text(
+                    en: "Record Clip (MP4 / GIF): Drag area to record  ·  Space: Window  ·  Esc: Cancel",
+                    tr: "Klip Kaydet (MP4 / GIF): Kaydedilecek alanı sürükle  ·  Space: Pencere  ·  Esc: İptal"
+                )
+            case .ruler:
+                hint = L10n.text(
+                    en: "Screen Ruler: Hover between elements · Click: Copy pt · Esc: Cancel",
+                    tr: "Ekran Cetveli: Öğeler arasında gez · Tık: pt kopyala · Esc: İptal"
+                )
             case .capture, .windowCapture:
                 hint = L10n.text(
-                    en: "Drag to select area  ·  Space: Window Capture  ·  C: Color  ·  Esc: Cancel",
-                    tr: "Alan seçmek için sürükleyin  ·  Space: Pencere Yakala  ·  C: Renk  ·  Esc: İptal"
+                    en: "Drag to select  ·  Space: Window  ·  L: Ruler  ·  C: Color  ·  Esc: Cancel",
+                    tr: "Alan seçmek için sürükle  ·  Space: Pencere  ·  L: Cetvel  ·  C: Renk  ·  Esc: İptal"
                 )
             }
         }
@@ -2820,10 +3245,22 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             updateHandlesVisuals()
         }
 
-        updateCursor(at: pt)
+        updateCursor(at: pt, precomputedHandle: .some(nextHovered))
         if selectionRect == nil {
             updatePreSelectionVisuals()
         }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard selectionRect == nil, case .none = dragMode else { return }
+        cursorPoint = nil
+        if hoveredWindow != nil {
+            hoveredWindow = nil
+            hideWindowHighlightLayer()
+            updateWindowBadge()
+        }
+        updatePreSelectionVisuals()
+        updateScrimPath()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -2835,6 +3272,19 @@ final class SelectionView: NSView, NSTextFieldDelegate {
 
         let pt = convert(event.locationInWindow, from: nil)
 
+        // Direct Screen Ruler mode: 1 click copies measured pt (or Shift+Click copies px)!
+        if isRulerMode && selectionRect == nil {
+            cursorPoint = pt
+            updateRulerVisuals(at: pt)
+            if let m = latestRulerMeasurement, let screen = screenRef {
+                let text = event.modifierFlags.contains(.shift)
+                    ? "\(m.widthPx) × \(m.heightPx) px"
+                    : "\(m.widthPt) × \(m.heightPt) pt"
+                onAction?(.copyRulerMeasurement(text, screen))
+            }
+            return
+        }
+
         // Direct Eyedropper mode: 1 click copies the exact pixel's HEX color immediately!
         if mode == .eyedropper {
             cursorPoint = pt
@@ -2844,9 +3294,35 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             return
         }
 
-        // Smart Window Pick mode: 1 click selects the hovered app window and pops open the Liquid Glass toolbar!
+        // Smart Window Pick mode: 1 click selects the hovered app window
         if selectionRect == nil && isWindowPickMode {
             if let win = WindowDetector.window(at: pt, in: detectedWindows) {
+                let winRect = win.localRect.intersection(bounds)
+                if !mode.isInteractiveCapture, let screen = screenRef, winRect.width >= 12, winRect.height >= 12 {
+                    let screenRect = window?.convertToScreen(convert(winRect, to: nil)) ?? screen.frame
+                    SoundFX.playTick()
+                    if mode == .clipSelect {
+                        onAction?(.clipRegion(screenRect, screen))
+                        return
+                    }
+                    if let image = frozenImage,
+                       let rendered = AnnotationRenderer.renderAnnotatedCrop(
+                           sourceImage: image,
+                           selectionRect: winRect,
+                           viewSize: bounds.size,
+                           items: []
+                       ) {
+                        if mode == .beforeAfterSelect {
+                            onAction?(.beforeAfterStart(rendered, screenRect, screen))
+                            return
+                        }
+                        if case .beforeAfterSelectSecond = mode {
+                            onAction?(.beforeAfterSecond(rendered, screenRect, screen))
+                            return
+                        }
+                    }
+                }
+
                 onSelectionStarted?()
                 selectionRect = win.localRect
                 isWindowPickMode = false
@@ -3019,9 +3495,69 @@ final class SelectionView: NSView, NSTextFieldDelegate {
 
         switch finishedMode {
         case .creatingSelection:
+            if case .beforeAfterSelectSecond(let refSize) = mode {
+                let releasePt = convert(event.locationInWindow, from: nil)
+                let resolvedSel: CGRect
+                if let sel = selectionRect, sel.width >= 6, sel.height >= 6 {
+                    resolvedSel = sel
+                } else {
+                    resolvedSel = stampRect(centeredAt: releasePt, size: refSize)
+                }
+                if let image = frozenImage,
+                   let screen = screenRef,
+                   resolvedSel.width >= 8,
+                   resolvedSel.height >= 8,
+                   let rendered = AnnotationRenderer.renderAnnotatedCrop(
+                       sourceImage: image,
+                       selectionRect: resolvedSel,
+                       viewSize: bounds.size,
+                       items: []
+                   ) {
+                    let screenRect = window?.convertToScreen(convert(resolvedSel, to: nil)) ?? screen.frame
+                    onAction?(.beforeAfterSecond(rendered, screenRect, screen))
+                } else {
+                    selectionRect = nil
+                    updateSelectionVisuals(annotationsChanged: false)
+                    updatePreSelectionVisuals()
+                }
+                return
+            }
+
             if let sel = selectionRect, sel.width >= 4, sel.height >= 4 {
                 if mode == .ocrOnly {
                     emit(.ocr)
+                    return
+                }
+                if mode == .scrollSelect {
+                    if let screen = screenRef {
+                        let screenRect = window?.convertToScreen(convert(sel, to: nil)) ?? screen.frame
+                        onAction?(.scrollRegion(screenRect, screen))
+                    }
+                    return
+                }
+                if mode == .clipSelect {
+                    if sel.width >= 16, sel.height >= 16, let screen = screenRef {
+                        let screenRect = window?.convertToScreen(convert(sel, to: nil)) ?? screen.frame
+                        onAction?(.clipRegion(screenRect, screen))
+                    } else {
+                        selectionRect = nil
+                        updateSelectionVisuals(annotationsChanged: false)
+                        updatePreSelectionVisuals()
+                    }
+                    return
+                }
+                if mode == .beforeAfterSelect {
+                    if let image = frozenImage,
+                       let screen = screenRef,
+                       let rendered = AnnotationRenderer.renderAnnotatedCrop(
+                           sourceImage: image,
+                           selectionRect: sel,
+                           viewSize: bounds.size,
+                           items: []
+                       ) {
+                        let screenRect = window?.convertToScreen(convert(sel, to: nil)) ?? screen.frame
+                        onAction?(.beforeAfterStart(rendered, screenRect, screen))
+                    }
                     return
                 }
                 ensureActionBar().isHidden = false
@@ -3151,7 +3687,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         }
     }
 
-    private func updateCursor(at point: CGPoint) {
+    private func updateCursor(at point: CGPoint, precomputedHandle: ResizeHandle?? = nil) {
         guard let sel = selectionRect else {
             if isWindowPickMode {
                 if hoveredWindow != nil {
@@ -3181,7 +3717,13 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             NSCursor.crosshair.set()
             return
         }
-        if let handle = SelectionGeometry.hitTestHandle(at: point, for: sel, tolerance: 10) {
+        let resolvedHandle: ResizeHandle?
+        if let precomputed = precomputedHandle {
+            resolvedHandle = precomputed
+        } else {
+            resolvedHandle = SelectionGeometry.hitTestHandle(at: point, for: sel, tolerance: 10)
+        }
+        if let handle = resolvedHandle {
             switch handle {
             case .left, .right: NSCursor.resizeLeftRight.set()
             case .top, .bottom: NSCursor.resizeUpDown.set()
@@ -3256,8 +3798,14 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         let key = event.charactersIgnoringModifiers?.lowercased()
 
         // Space toggles Smart Window Detection mode before a selection is made
-        if noMods && selectionRect == nil && event.keyCode == 49 && mode.isInteractiveCapture {
+        if noMods && selectionRect == nil && event.keyCode == 49 && mode.supportsWindowPickToggle {
             toggleWindowPickMode()
+            return
+        }
+
+        // L toggles live 120 FPS Screen Ruler before a selection is made
+        if noMods && selectionRect == nil && key == "l" && (mode.isInteractiveCapture || mode == .ruler) {
+            toggleRulerMode()
             return
         }
 
@@ -3283,6 +3831,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
             case "b": toggleTool(.blur); return
             case "m": toggleTool(.mosaic); return
             case "t": toggleTool(.text); return
+            case "r": performAutoRedact(); return
             case "0": activeTool = .select; refreshToolbars(); updateHandlesVisuals(); updateDimensionBadge(); return
             case "g": emit(.beautify); return
             case "p": emit(.pin); return
@@ -3367,7 +3916,7 @@ final class SelectionView: NSView, NSTextFieldDelegate {
         case .saveAs:
             onAction?(.saveAs(rendered, screen))
         case .pin:
-            onAction?(.pin(rendered, sel.size, screen))
+            onAction?(.pin(rendered, sel.size, screenRect, screen))
         case .beautify:
             onAction?(.beautify(rendered, screenRect, screen))
         case .ocr:

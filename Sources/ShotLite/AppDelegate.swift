@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var overlayViews: [SelectionView] = []
     private var isCapturing = false
     private var previousFrontmostApp: NSRunningApplication?
+    private var pendingBeforeAfterSecondPicked: ((CGImage, CGRect, NSScreen) -> Void)?
+    private var pendingBeforeAfterSecondCancelled: (() -> Void)?
 
     // On-demand panels & control center (nil/closed when idle -> 0 KB RAM)
     private var shortcutController: ShortcutPanelController?
@@ -33,7 +35,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var jpegMenuItem: NSMenuItem?
     private var copyOnSaveMenuItem: NSMenuItem?
     private var quickPreviewMenuItem: NSMenuItem?
+    private var secretShieldMenuItem: NSMenuItem?
     private var soundMenuItem: NSMenuItem?
+    private var unlockGhostPinsMenuItem: NSMenuItem?
     private var closePinsMenuItem: NSMenuItem?
     private var loginItemMenuItem: NSMenuItem?
     private var languageMenuItems: [AppLanguage: NSMenuItem] = [:]
@@ -61,6 +65,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusIconResetWork = nil
         popoverController.close()
         BeautifyStudioManager.shared.closeIfOpen()
+        ScreenClipRecorder.shared.cancelForTermination()
+        ScrollingCaptureController.shared.cancel()
+        BeforeAfterCaptureController.shared.cancel()
         CountdownHUD.shared.cancel()
         tearDownOverlays(restorePreviousApp: false)
         PinManager.shared.closeAll()
@@ -154,6 +161,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(areaItem)
         captureAreaMenuItem = areaItem
 
+        let clipItem = NSMenuItem(title: L10n.text(en: "Record Clip (MP4 / GIF)", tr: "Klip Kaydet (MP4 / GIF)"), action: #selector(startRecordClipFromMenu), keyEquivalent: "")
+        clipItem.target = self
+        clipItem.image = tintedSymbol("record.circle", color: .systemRed)
+        menu.addItem(clipItem)
+
         let windowItem = NSMenuItem(title: L10n.text(en: "Window Capture (Space)", tr: "Pencere Yakala (Space)"), action: #selector(startWindowCaptureFromMenu), keyEquivalent: "")
         windowItem.target = self
         windowItem.image = tintedSymbol("macwindow", color: .systemTeal)
@@ -180,6 +192,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         delayedItem.target = self
         delayedItem.image = tintedSymbol("timer", color: .systemOrange)
         menu.addItem(delayedItem)
+
+        let scrollItem = NSMenuItem(title: L10n.text(en: "Scrolling Capture", tr: "Kaydırmalı Yakala"), action: #selector(startScrollingCaptureFromMenu), keyEquivalent: "")
+        scrollItem.target = self
+        scrollItem.image = tintedSymbol("arrow.up.and.down.text.horizontal", color: .secondaryLabelColor)
+        menu.addItem(scrollItem)
+
+        let beforeAfterItem = NSMenuItem(title: L10n.text(en: "Before / After (2-Step)", tr: "Önce / Sonra (2 Adım)"), action: #selector(startBeforeAfterFromMenu), keyEquivalent: "")
+        beforeAfterItem.target = self
+        beforeAfterItem.image = tintedSymbol("rectangle.split.2x1", color: .secondaryLabelColor)
+        menu.addItem(beforeAfterItem)
+
+        let rulerItem = NSMenuItem(title: L10n.text(en: "Screen Ruler (px / pt)", tr: "Ekran Cetveli (px / pt)"), action: #selector(startScreenRulerFromMenu), keyEquivalent: "")
+        rulerItem.target = self
+        rulerItem.image = tintedSymbol("ruler", color: .secondaryLabelColor)
+        menu.addItem(rulerItem)
 
         menu.addItem(.separator())
 
@@ -259,6 +286,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(previewToggle)
         quickPreviewMenuItem = previewToggle
 
+        let secretShieldToggle = NSMenuItem(title: L10n.text(en: "Secret Shield (Auto-Detect PII)", tr: "Gizli Kalkan (Otomatik Sansür)"), action: #selector(toggleSecretShield), keyEquivalent: "")
+        secretShieldToggle.target = self
+        secretShieldToggle.image = tintedSymbol("lock.shield", color: .systemYellow)
+        menu.addItem(secretShieldToggle)
+        secretShieldMenuItem = secretShieldToggle
+
         let soundToggle = NSMenuItem(title: L10n.text(en: "Shutter Sound", tr: "Deklanşör Sesi"), action: #selector(toggleSoundFX), keyEquivalent: "")
         soundToggle.target = self
         soundToggle.image = tintedSymbol("speaker.wave.2.fill", color: .systemMint)
@@ -274,6 +307,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         shortcutItem.target = self
         shortcutItem.image = tintedSymbol("keyboard.fill", color: .systemPurple)
         menu.addItem(shortcutItem)
+
+        let unlockGhostItem = NSMenuItem(title: L10n.text(en: "Unlock Ghost Overlay Pins", tr: "Hayalet Sabitlemeleri Çöz"), action: #selector(unlockGhostPins), keyEquivalent: "")
+        unlockGhostItem.target = self
+        unlockGhostItem.image = tintedSymbol("square.stack.3d.up.slash", color: .systemYellow)
+        unlockGhostItem.isHidden = true
+        menu.addItem(unlockGhostItem)
+        unlockGhostPinsMenuItem = unlockGhostItem
 
         let closePinsItem = NSMenuItem(title: L10n.text(en: "Close Pinned Images", tr: "Sabit Görselleri Kapat"), action: #selector(closeAllPins), keyEquivalent: "")
         closePinsItem.target = self
@@ -312,7 +352,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         jpegMenuItem = nil
         copyOnSaveMenuItem = nil
         quickPreviewMenuItem = nil
+        secretShieldMenuItem = nil
         soundMenuItem = nil
+        unlockGhostPinsMenuItem = nil
         closePinsMenuItem = nil
         loginItemMenuItem = nil
         languageMenuItems.removeAll()
@@ -337,28 +379,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func makePopoverCallbacks() -> MenuBarPopoverController.Callbacks {
         MenuBarPopoverController.Callbacks(
             onAreaCapture: { [weak self] in self?.startCapture(mode: .capture, allowToggleCancel: false) },
+            onRecordClip: { [weak self] in self?.startCapture(mode: .clipSelect, allowToggleCancel: false) },
             onWindowCapture: { [weak self] in self?.startCapture(mode: .windowCapture, allowToggleCancel: false) },
-            onOCRCapture: { [weak self] in self?.startCapture(mode: .ocrOnly, allowToggleCancel: false) },
-            onEyedropper: { [weak self] in self?.startCapture(mode: .eyedropper, allowToggleCancel: false) },
             onFullScreen: { [weak self] in self?.captureFullScreenToClipboard() },
             onDelayedCapture: { [weak self] in self?.startDelayedCaptureFromMenu() },
+            onScrollingCapture: { [weak self] in self?.startCapture(mode: .scrollSelect, allowToggleCancel: false) },
+            onBeforeAfter: { [weak self] in self?.startCapture(mode: .beforeAfterSelect, allowToggleCancel: false) },
+            onScreenRuler: { [weak self] in self?.startCapture(mode: .ruler, allowToggleCancel: false) },
+            onOCRCapture: { [weak self] in self?.startCapture(mode: .ocrOnly, allowToggleCancel: false) },
+            onEyedropper: { [weak self] in self?.startCapture(mode: .eyedropper, allowToggleCancel: false) },
             onCopyRecent: { [weak self] item in
-                guard let self, let data = RecentCapturesStore.shared.loadPNGData(for: item) else { return }
-                if self.copyPNGDataToClipboard(data) {
-                    SoundFX.playShutter()
-                    self.pulseStatusIconSuccess()
-                    ToastHUD.shared.show(message: L10n.text(en: "Recent capture copied to clipboard", tr: "Son yakalama panoya kopyalandı"), accent: .success)
+                guard let self else { return }
+                if item.isVideoOrGIF {
+                    let targetURL = item.savedURL ?? item.tempPNGURL
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    if pb.writeObjects([targetURL as NSURL]) {
+                        SoundFX.playShutter()
+                        self.pulseStatusIconSuccess()
+                        ToastHUD.shared.show(
+                            message: L10n.text(en: "Clip copied to clipboard", tr: "Klip panoya kopyalandı"),
+                            accent: .success
+                        )
+                    }
+                    return
+                }
+                let fileURL = item.tempPNGURL
+                Task { @MainActor [weak self] in
+                    let data = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadPNGData(from: fileURL)
+                    }.value
+                    guard let self, let data else { return }
+                    if self.copyPNGDataToClipboard(data) {
+                        SoundFX.playShutter()
+                        self.pulseStatusIconSuccess()
+                        ToastHUD.shared.show(
+                            message: L10n.text(en: "Recent capture copied to clipboard", tr: "Son yakalama panoya kopyalandı"),
+                            accent: .success
+                        )
+                    }
                 }
             },
             onBeautifyRecent: { [weak self] item in
-                guard let self,
-                      let img = RecentCapturesStore.shared.loadCGImage(for: item),
-                      let scr = ScreenCapturer.screenUnderCursor() ?? NSScreen.main else { return }
-                self.presentBeautifyStudio(for: img, on: scr)
+                guard let self, !item.isVideoOrGIF else { return }
+                let fileURL = item.tempPNGURL
+                Task { @MainActor [weak self] in
+                    let img = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadCGImage(from: fileURL)
+                    }.value
+                    guard let self,
+                          let img,
+                          let scr = ScreenCapturer.screenUnderCursor() ?? NSScreen.main else { return }
+                    self.presentBeautifyStudio(for: img, on: scr)
+                }
             },
             onChooseFolder: { [weak self] in self?.chooseSaveFolder() },
             onOpenFolder: { [weak self] in self?.openSaveFolder() },
             onOpenShortcuts: { [weak self] in self?.openShortcutPanel() },
+            onUnlockGhostPins: { [weak self] in self?.unlockGhostPins() },
             onCloseAllPins: { [weak self] in self?.closeAllPins() },
             onToggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
             onLanguageChanged: { [weak self] _ in
@@ -438,12 +516,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         jpegMenuItem?.state = prefs.imageFormat == .jpeg ? .on : .off
         copyOnSaveMenuItem?.state = prefs.copyOnSave ? .on : .off
         quickPreviewMenuItem?.state = prefs.showQuickPreview ? .on : .off
+        secretShieldMenuItem?.state = prefs.secretShieldEnabled ? .on : .off
         soundMenuItem?.state = prefs.playSound ? .on : .off
         loginItemMenuItem?.state = prefs.launchAtLogin ? .on : .off
         for (lang, item) in languageMenuItems {
             item.state = (prefs.appLanguage == lang) ? .on : .off
         }
 
+        unlockGhostPinsMenuItem?.isHidden = !PinManager.shared.hasGhostPins
         let pinCount = PinManager.shared.activeCount
         closePinsMenuItem?.isHidden = (pinCount == 0)
         closePinsMenuItem?.title = L10n.text(en: "Close Pinned Images (\(pinCount))", tr: "Sabit Görselleri Kapat (\(pinCount))")
@@ -505,35 +585,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - Capture Flows
 
     @objc func startAreaCaptureFromMenu() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
-            self?.startCapture(mode: .capture, allowToggleCancel: false)
-        }
+        startCapture(mode: .capture, allowToggleCancel: false)
+    }
+
+    @objc func startRecordClipFromMenu() {
+        startCapture(mode: .clipSelect, allowToggleCancel: false)
     }
 
     @objc func startWindowCaptureFromMenu() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
-            self?.startCapture(mode: .windowCapture, allowToggleCancel: false)
-        }
+        startCapture(mode: .windowCapture, allowToggleCancel: false)
     }
 
     @objc func startOCRCaptureFromMenu() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
-            self?.startCapture(mode: .ocrOnly, allowToggleCancel: false)
-        }
+        startCapture(mode: .ocrOnly, allowToggleCancel: false)
     }
 
     @objc func startEyedropperFromMenu() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
-            self?.startCapture(mode: .eyedropper, allowToggleCancel: false)
-        }
+        startCapture(mode: .eyedropper, allowToggleCancel: false)
+    }
+
+    @objc func startScrollingCaptureFromMenu() {
+        startCapture(mode: .scrollSelect, allowToggleCancel: false)
+    }
+
+    @objc func startBeforeAfterFromMenu() {
+        startCapture(mode: .beforeAfterSelect, allowToggleCancel: false)
+    }
+
+    @objc func startScreenRulerFromMenu() {
+        startCapture(mode: .ruler, allowToggleCancel: false)
     }
 
     @objc func startDelayedCaptureFromMenu() {
         guard !isCapturing else { return }
+        ScreenClipRecorder.shared.cancelRecording()
         QuickPreviewHUD.shared.dismissImmediately()
         ToastHUD.shared.dismissImmediately()
         let screen = ScreenCapturer.screenUnderCursor()
@@ -543,14 +628,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func captureFullScreenFromMenu() {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(90))
-            self?.captureFullScreenToClipboard()
-        }
+        captureFullScreenToClipboard()
     }
 
     func startCapture(mode: OverlayMode, allowToggleCancel: Bool = true) {
         popoverController.close()
+        ScreenClipRecorder.shared.cancelRecording()
+        ScrollingCaptureController.shared.cancel()
+        if case .beforeAfterSelectSecond = mode {
+            // Preserve pendingBeforeAfterSecondPicked / Cancelled while picking the 2nd region
+        } else {
+            pendingBeforeAfterSecondPicked = nil
+            pendingBeforeAfterSecondCancelled = nil
+            BeforeAfterCaptureController.shared.cancel()
+        }
         CountdownHUD.shared.cancel()
         if isCapturing {
             if allowToggleCancel {
@@ -579,6 +670,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 self.presentOverlays(for: displays, mode: mode, detectedWindowsByDisplay: detectedWindows)
             } catch {
                 self.isCapturing = false
+                let cancelSecond = self.pendingBeforeAfterSecondCancelled
+                self.pendingBeforeAfterSecondPicked = nil
+                self.pendingBeforeAfterSecondCancelled = nil
+                cancelSecond?()
                 self.handleCaptureError(error)
             }
         }
@@ -587,6 +682,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func captureFullScreenToClipboard() {
         guard !isCapturing else { return }
         popoverController.close()
+        ScreenClipRecorder.shared.cancelRecording()
+        ScrollingCaptureController.shared.cancel()
+        BeforeAfterCaptureController.shared.cancel()
         CountdownHUD.shared.cancel()
         QuickPreviewHUD.shared.dismissImmediately()
         ToastHUD.shared.dismissImmediately()
@@ -702,7 +800,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func handleOverlayAction(_ action: OverlayAction) {
         switch action {
         case .cancel:
-            tearDownOverlays(restorePreviousApp: true)
+            let cancelFallback = pendingBeforeAfterSecondCancelled
+            pendingBeforeAfterSecondPicked = nil
+            pendingBeforeAfterSecondCancelled = nil
+            tearDownOverlays(restorePreviousApp: cancelFallback == nil)
+            cancelFallback?()
 
         case .copy(let image, let screenRect, let screen):
             tearDownOverlays(restorePreviousApp: true)
@@ -725,12 +827,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tearDownOverlays(restorePreviousApp: false)
             presentSaveAsPanel(image: image, screen: screen)
 
-        case .pin(let image, let size, let screen):
+        case .pin(let image, let size, let screenRect, let screen):
             tearDownOverlays(restorePreviousApp: false)
             SoundFX.playShutter()
-            pinImage(image, size: size, on: screen)
+            pinImage(image, size: size, captureRect: screenRect, on: screen)
             previousFrontmostApp?.activate()
             previousFrontmostApp = nil
+
+        case .scrollRegion(let rect, let screen):
+            tearDownOverlays(restorePreviousApp: true)
+            SoundFX.playTick()
+            ScrollingCaptureController.shared.start(
+                region: rect,
+                on: screen,
+                onComplete: { [weak self] stitched, region, scr in
+                    self?.finishCopyCapture(
+                        image: stitched,
+                        screenRect: region,
+                        screen: scr,
+                        title: L10n.text(en: "Scrolling Capture", tr: "Kaydırmalı Yakalama"),
+                        statusText: L10n.text(en: "Scroll Copied", tr: "Kaydırma Kopyalandı"),
+                        toastMessage: L10n.text(en: "Scrolling capture copied · Paste with ⌘V", tr: "Kaydırmalı yakalama kopyalandı · ⌘V ile yapıştır"),
+                        isFullScreen: false,
+                        flyToPreview: false
+                    )
+                },
+                onCancel: {}
+            )
+
+        case .beforeAfterStart(let beforeImg, let screenRect, let screen):
+            tearDownOverlays(restorePreviousApp: true)
+            SoundFX.playShutter()
+            BeforeAfterCaptureController.shared.begin(
+                beforeImage: beforeImg,
+                region: screenRect,
+                on: screen,
+                onRequestSecondSelection: { [weak self] refSize, onPicked, onCancelled in
+                    guard let self else {
+                        onCancelled()
+                        return
+                    }
+                    self.pendingBeforeAfterSecondPicked = onPicked
+                    self.pendingBeforeAfterSecondCancelled = onCancelled
+                    self.startCapture(mode: .beforeAfterSelectSecond(refSize), allowToggleCancel: false)
+                },
+                onComplete: { [weak self] before, after, region, scr in
+                    self?.presentBeforeAfterComparison(before: before, after: after, captureRect: region, on: scr)
+                },
+                onCancel: {}
+            )
+
+        case .beforeAfterSecond(let afterImg, let screenRect, let screen):
+            let picked = pendingBeforeAfterSecondPicked
+            pendingBeforeAfterSecondPicked = nil
+            pendingBeforeAfterSecondCancelled = nil
+            tearDownOverlays(restorePreviousApp: true)
+            picked?(afterImg, screenRect, screen)
+
+        case .clipRegion(let rect, let screen):
+            tearDownOverlays(restorePreviousApp: true)
+            SoundFX.playTick()
+            ScreenClipRecorder.shared.start(
+                region: rect,
+                on: screen,
+                onComplete: { [weak self] output in
+                    self?.finishRecordedClip(output, on: screen)
+                },
+                onCancel: {}
+            )
+
+        case .copyRulerMeasurement(let text, let screen):
+            tearDownOverlays(restorePreviousApp: true)
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(text, forType: .string)
+            SoundFX.playShutter()
+            pulseStatusIconSuccess()
+            ToastHUD.shared.show(
+                message: L10n.text(en: "Copied \(text)", tr: "\(text) kopyalandı"),
+                symbolName: "ruler",
+                accent: .success,
+                on: screen
+            )
 
         case .beautify(let image, _, let screen):
             tearDownOverlays(restorePreviousApp: false)
@@ -787,10 +965,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         BeautifyStudioManager.shared.present(image: image, on: screen, callbacks: callbacks)
     }
 
-    private func pinImage(_ image: CGImage, size: CGSize, on screen: NSScreen) {
+    private func pinImage(_ image: CGImage, size: CGSize, captureRect: CGRect? = nil, on screen: NSScreen) {
         PinManager.shared.pin(
             image: image,
             initialSize: size,
+            captureRect: captureRect,
             on: screen,
             onCopy: { [weak self] img, scr in
                 guard let self else { return }
@@ -808,38 +987,249 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onSave: { [weak self] img, scr in
                 self?.presentSaveAsPanel(image: img, screen: scr)
+            },
+            onReshoot: { rect, scr in
+                try? await ScreenCapturer.captureRect(rect, on: scr)
             }
         )
+    }
+
+    private func presentBeforeAfterComparison(
+        before: CGImage,
+        after: CGImage,
+        captureRect: CGRect,
+        on screen: NSScreen
+    ) {
+        SoundFX.playShutter()
+        pulseStatusIconSuccess()
+
+        Task { @MainActor [weak self] in
+            let diff = await Task.detached(priority: .userInitiated) {
+                ImageDiffEngine.computeDiff(before: before, after: after)
+            }.value
+
+            guard let self else { return }
+            let scale = max(1.0, screen.backingScaleFactor)
+            let refCanvas = diff?.normalizedBeforeImage ?? before
+            let initialSize = CGSize(
+                width: max(120, CGFloat(refCanvas.width) / scale),
+                height: max(84, CGFloat(refCanvas.height) / scale)
+            )
+            PinManager.shared.pinComparison(
+                before: before,
+                after: after,
+                diffResult: diff,
+                initialSize: initialSize,
+                captureRect: captureRect,
+                on: screen,
+                onCopy: { [weak self] img, scr in
+                    guard let self else { return }
+                    SoundFX.playShutter()
+                    self.pulseStatusIconSuccess()
+                    Task { @MainActor [weak self] in
+                        let pngData = await Task.detached(priority: .userInitiated) {
+                            ImageEncoder.encode(img, format: .png)
+                        }.value
+                        guard let self, let pngData else { return }
+                        if self.copyPNGDataToClipboard(pngData) {
+                            ToastHUD.shared.show(message: L10n.text(en: "Pinned image copied", tr: "Sabit görsel kopyalandı"), accent: .success, on: scr)
+                        }
+                    }
+                },
+                onSave: { [weak self] img, scr in
+                    self?.presentSaveAsPanel(image: img, screen: scr)
+                },
+                onReshoot: { rect, scr in
+                    try? await ScreenCapturer.captureRect(rect, on: scr)
+                }
+            )
+
+            let pct = diff.map { String(format: "%.1f%%", $0.changedPercent) } ?? ""
+            let msg = pct.isEmpty
+                ? L10n.text(en: "Before / After ready · Drag divider or ⌘E for PR card", tr: "Önce / Sonra hazır · Perdeyi sürükle veya ⌘E ile kart kopyala")
+                : L10n.text(en: "Before / After ready (\(pct) diff) · ⌘E for PR card", tr: "Önce / Sonra hazır (\(pct) fark) · Kart için ⌘E")
+            ToastHUD.shared.show(message: msg, symbolName: "rectangle.split.2x1", accent: .success, on: screen)
+        }
+    }
+
+    private func finishRecordedClip(_ output: RecordedClipOutput, on screen: NSScreen) {
+        let directory = prefs.validatedSaveFolderURL()
+        let copyOnSave = prefs.copyOnSave
+        let showPreview = prefs.showQuickPreview
+        let poster = output.thumbnail
+        let pixelSize = output.pixelSize
+        let format = output.format
+        let tempURL = output.tempFileURL
+        let duration = output.durationSeconds
+
+        SoundFX.playShutter()
+        pulseStatusIconSuccess()
+
+        struct ClipFinalizeResult: Sendable {
+            let savedURL: URL
+            let previewThumb: CGImage?
+            let recentThumb: CGImage?
+        }
+
+        Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<ClipFinalizeResult, Error> in
+                try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                let filename = ImageEncoder.defaultMediaFilename(fileExtension: format.fileExtension)
+                let targetURL = ImageEncoder.uniqueFileURL(in: directory, baseFilename: filename)
+                do {
+                    try FileManager.default.copyItem(at: tempURL, to: targetURL)
+                } catch {
+                    return .failure(error)
+                }
+                let pThumb = ImageEncoder.makeThumbnail(
+                    from: poster,
+                    maxPixelWidth: 500,
+                    maxPixelHeight: 300,
+                    interpolation: .medium
+                )
+                let rThumb = ImageEncoder.makeThumbnail(
+                    from: pThumb ?? poster,
+                    maxPixelWidth: 220,
+                    maxPixelHeight: 136,
+                    interpolation: .high
+                )
+                return .success(ClipFinalizeResult(
+                    savedURL: targetURL,
+                    previewThumb: pThumb,
+                    recentThumb: rThumb
+                ))
+            }.value
+
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                try? FileManager.default.removeItem(at: tempURL)
+                self.showErrorAlert(
+                    title: L10n.text(en: "Clip Save Failed", tr: "Klip Kaydı Başarısız"),
+                    message: error.localizedDescription
+                )
+            case .success(let finalized):
+                var copied = false
+                if copyOnSave {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    copied = pb.writeObjects([finalized.savedURL as NSURL])
+                }
+
+                let badgeText = "\(format.displayName) · \(String(format: "%.1fs", duration))"
+                var tempRetained = false
+                if let rThumb = finalized.recentThumb {
+                    RecentCapturesStore.shared.recordPrepared(
+                        thumbnail: rThumb,
+                        pixelSize: pixelSize,
+                        tempFileURL: tempURL,
+                        savedURL: finalized.savedURL,
+                        title: finalized.savedURL.lastPathComponent,
+                        mediaBadge: format.displayName
+                    )
+                    tempRetained = true
+                }
+
+                if showPreview, let pThumb = finalized.previewThumb {
+                    tempRetained = true
+                    let status = copied
+                        ? L10n.text(en: "\(format.displayName) Saved · Copied", tr: "\(format.displayName) Kaydedildi · Kopyalandı")
+                        : L10n.text(en: "\(format.displayName) Saved", tr: "\(format.displayName) Kaydedildi")
+                    self.showQuickPreview(
+                        thumbnail: pThumb,
+                        pixelSize: pixelSize,
+                        backingFileURL: tempURL,
+                        statusText: status,
+                        savedURL: finalized.savedURL,
+                        mediaBadge: badgeText,
+                        skipSecretShield: true,
+                        on: screen,
+                        arrivalBounce: true
+                    )
+                } else {
+                    if !tempRetained {
+                        try? FileManager.default.removeItem(at: tempURL)
+                    }
+                    var msg = L10n.text(
+                        en: "Saved \(badgeText): \(finalized.savedURL.lastPathComponent)",
+                        tr: "Kaydedildi (\(badgeText)): \(finalized.savedURL.lastPathComponent)"
+                    )
+                    if copied {
+                        msg += L10n.text(en: " · Copied", tr: " · Kopyalandı")
+                    }
+                    ToastHUD.shared.show(message: msg, symbolName: "film", accent: .success, on: screen)
+                }
+            }
+        }
     }
 
     private func showQuickPreview(
         thumbnail: CGImage,
         pixelSize: CGSize,
         backingFileURL: URL,
+        captureRect: CGRect? = nil,
         statusText: String,
         savedURL: URL?,
+        mediaBadge: String? = nil,
+        skipSecretShield: Bool = false,
         on screen: NSScreen,
         arrivalBounce: Bool = false
     ) {
         let actions = QuickPreviewHUD.Actions(
             onPin: { [weak self] fileURL, size, scr in
-                guard let self, let decoded = RecentCapturesStore.loadCGImage(from: fileURL) else { return }
-                self.pinImage(decoded, size: size, on: scr)
+                Task { @MainActor [weak self] in
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadCGImage(from: fileURL)
+                    }.value
+                    guard let self, let decoded else { return }
+                    self.pinImage(decoded, size: size, captureRect: captureRect, on: scr)
+                }
             },
             onBeautify: { [weak self] fileURL, scr in
-                guard let self, let decoded = RecentCapturesStore.loadCGImage(from: fileURL) else { return }
-                self.presentBeautifyStudio(for: decoded, on: scr)
+                Task { @MainActor [weak self] in
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadCGImage(from: fileURL)
+                    }.value
+                    guard let self, let decoded else { return }
+                    self.presentBeautifyStudio(for: decoded, on: scr)
+                }
             },
             onOCR: { [weak self] fileURL, scr in
-                guard let self, let decoded = RecentCapturesStore.loadCGImage(from: fileURL) else { return }
-                self.runOutOfProcessOCR(image: decoded, screen: scr)
+                Task { @MainActor [weak self] in
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadCGImage(from: fileURL)
+                    }.value
+                    guard let self, let decoded else { return }
+                    self.runOutOfProcessOCR(image: decoded, screen: scr)
+                }
             },
             onSave: { [weak self] fileURL, scr in
-                guard let self, let decoded = RecentCapturesStore.loadCGImage(from: fileURL) else { return }
-                self.presentSaveAsPanel(image: decoded, screen: scr)
+                Task { @MainActor [weak self] in
+                    let decoded = await Task.detached(priority: .userInitiated) {
+                        RecentCapturesStore.loadCGImage(from: fileURL)
+                    }.value
+                    guard let self, let decoded else { return }
+                    self.presentSaveAsPanel(image: decoded, screen: scr)
+                }
             },
             onCopy: { [weak self] fileURL, scr in
                 guard let self else { return }
+                let ext = fileURL.pathExtension.lowercased()
+                if ext == "mp4" || ext == "gif" {
+                    let targetURL = savedURL ?? fileURL
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    if pb.writeObjects([targetURL as NSURL]) {
+                        SoundFX.playShutter()
+                        self.pulseStatusIconSuccess()
+                        ToastHUD.shared.show(
+                            message: L10n.text(en: "Clip copied to clipboard again", tr: "Klip panoya tekrar kopyalandı"),
+                            accent: .success,
+                            on: scr
+                        )
+                    }
+                    return
+                }
                 Task { @MainActor [weak self] in
                     let data = await Task.detached(priority: .userInitiated) {
                         RecentCapturesStore.loadPNGData(from: fileURL)
@@ -857,16 +1247,156 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         )
 
-        QuickPreviewHUD.shared.show(
+        let sessionID = QuickPreviewHUD.shared.show(
             thumbnail: thumbnail,
             pixelSize: pixelSize,
             backingFileURL: backingFileURL,
             statusText: statusText,
             savedURL: savedURL,
+            mediaBadge: mediaBadge,
             on: screen,
             arrivalBounce: arrivalBounce,
             actions: actions
         )
+
+        if prefs.secretShieldEnabled && !skipSecretShield {
+            runSecretShieldScan(
+                sessionID: sessionID,
+                backingFileURL: backingFileURL,
+                savedURL: savedURL,
+                on: screen
+            )
+        }
+    }
+
+    private func runSecretShieldScan(
+        sessionID: UUID,
+        backingFileURL: URL,
+        savedURL: URL?,
+        on screen: NSScreen
+    ) {
+        Task { @MainActor [weak self] in
+            let matches: [SensitiveMatch] = await Task.detached(priority: .utility) { () -> [SensitiveMatch] in
+                guard let img = RecentCapturesStore.loadCGImage(from: backingFileURL),
+                      img.width >= 60, img.height >= 20 else {
+                    return []
+                }
+                guard let lines = try? await OCRRunner.recognizeBoxes(from: img),
+                      !lines.isEmpty else {
+                    return []
+                }
+                return PIIRedactor.detectSensitiveRegions(in: lines)
+            }.value
+
+            guard let self, !matches.isEmpty else { return }
+            var didTrigger = false
+            QuickPreviewHUD.shared.attachSecretShieldWarning(
+                sessionID: sessionID,
+                matchCount: matches.count
+            ) { [weak self] in
+                guard let self, !didTrigger else { return }
+                didTrigger = true
+                self.applySecretShieldRedaction(
+                    sessionID: sessionID,
+                    backingFileURL: backingFileURL,
+                    savedURL: savedURL,
+                    matches: matches,
+                    on: screen
+                )
+            }
+        }
+    }
+
+    private func applySecretShieldRedaction(
+        sessionID: UUID,
+        backingFileURL: URL,
+        savedURL: URL?,
+        matches: [SensitiveMatch],
+        on screen: NSScreen
+    ) {
+        Task { @MainActor [weak self] in
+            struct RedactOutput: Sendable {
+                let pngData: Data
+                let previewThumb: CGImage?
+                let recentThumb: CGImage?
+            }
+
+            let output: RedactOutput? = await Task.detached(priority: .userInitiated) {
+                guard let source = RecentCapturesStore.loadCGImage(from: backingFileURL),
+                      let redacted = PIIRedactor.redact(image: source, matches: matches),
+                      let pngData = ImageEncoder.encode(redacted, format: .png) else {
+                    return nil
+                }
+
+                // Overwrite temp backing file in its existing format
+                if backingFileURL.pathExtension.lowercased() == "jpg" || backingFileURL.pathExtension.lowercased() == "jpeg" {
+                    if let jpgData = ImageEncoder.encode(redacted, format: .jpeg) {
+                        try? jpgData.write(to: backingFileURL, options: .atomic)
+                    } else {
+                        try? pngData.write(to: backingFileURL, options: .atomic)
+                    }
+                } else {
+                    try? pngData.write(to: backingFileURL, options: .atomic)
+                }
+
+                // Also overwrite saved file on disk so unredacted PII is not left behind
+                if let savedURL {
+                    let ext = savedURL.pathExtension.lowercased()
+                    if ext == "jpg" || ext == "jpeg" {
+                        if let jpgData = ImageEncoder.encode(redacted, format: .jpeg) {
+                            try? jpgData.write(to: savedURL, options: .atomic)
+                        }
+                    } else {
+                        try? pngData.write(to: savedURL, options: .atomic)
+                    }
+                }
+
+                let previewThumb = ImageEncoder.makeThumbnail(
+                    from: redacted,
+                    maxPixelWidth: 500,
+                    maxPixelHeight: 300,
+                    interpolation: .medium
+                )
+                let recentThumb = ImageEncoder.makeThumbnail(
+                    from: previewThumb ?? redacted,
+                    maxPixelWidth: 220,
+                    maxPixelHeight: 136,
+                    interpolation: .high
+                )
+                return RedactOutput(pngData: pngData, previewThumb: previewThumb, recentThumb: recentThumb)
+            }.value
+
+            guard let self, let output else {
+                ToastHUD.shared.show(
+                    message: L10n.text(en: "Could not redact image", tr: "Görsel sansürlenemedi"),
+                    symbolName: "xmark.circle.fill",
+                    accent: .error,
+                    on: screen
+                )
+                return
+            }
+
+            _ = self.copyPNGDataToClipboard(output.pngData)
+            if let rt = output.recentThumb {
+                RecentCapturesStore.shared.replaceThumbnail(forTempURL: backingFileURL, with: rt)
+            }
+            QuickPreviewHUD.shared.markRedacted(
+                sessionID: sessionID,
+                updatedThumbnail: output.previewThumb,
+                updatedBackingURL: backingFileURL
+            )
+            SoundFX.playShutter()
+            self.pulseStatusIconSuccess()
+            ToastHUD.shared.show(
+                message: L10n.text(
+                    en: "Redacted \(matches.count) sensitive item(s) & copied",
+                    tr: "\(matches.count) hassas veri sansürlendi ve kopyalandı"
+                ),
+                symbolName: "lock.shield.fill",
+                accent: .success,
+                on: screen
+            )
+        }
     }
 
     private func runOutOfProcessOCR(image: CGImage, screen: NSScreen) {
@@ -894,17 +1424,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     SoundFX.playShutter()
                     self?.pulseStatusIconSuccess()
                     let lineCount = text.components(separatedBy: .newlines).count
-                    let suffix = lineCount > 1
-                        ? L10n.text(en: "\(lineCount) lines", tr: "\(lineCount) satır")
-                        : L10n.text(en: "\(text.count) chars", tr: "\(text.count) karakter")
-                    ToastHUD.shared.show(
-                        message: L10n.text(
-                            en: "Text copied (\(suffix)) · Paste with ⌘V",
-                            tr: "Metin kopyalandı (\(suffix)) · ⌘V ile yapıştır"
-                        ),
-                        accent: .success,
-                        on: screen
+                    let isSingleBarcodeOrURL = lineCount == 1 && (
+                        text.hasPrefix("http://") || text.hasPrefix("https://") || text.hasPrefix("WIFI:")
                     )
+                    if isSingleBarcodeOrURL {
+                        ToastHUD.shared.show(
+                            message: L10n.text(
+                                en: "Link / QR copied · Paste with ⌘V",
+                                tr: "Bağlantı / QR kopyalandı · ⌘V ile yapıştır"
+                            ),
+                            symbolName: "qrcode.viewfinder",
+                            accent: .success,
+                            on: screen
+                        )
+                    } else {
+                        let suffix = lineCount > 1
+                            ? L10n.text(en: "\(lineCount) lines", tr: "\(lineCount) satır")
+                            : L10n.text(en: "\(text.count) chars", tr: "\(text.count) karakter")
+                        ToastHUD.shared.show(
+                            message: L10n.text(
+                                en: "Text copied (\(suffix)) · Paste with ⌘V",
+                                tr: "Metin kopyalandı (\(suffix)) · ⌘V ile yapıştır"
+                            ),
+                            accent: .success,
+                            on: screen
+                        )
+                    }
                 }
             } catch {
                 ToastHUD.shared.show(
@@ -1007,6 +1552,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         thumbnail: thumb,
                         pixelSize: pixelSize,
                         backingFileURL: tempURL,
+                        captureRect: isFullScreen ? nil : screenRect,
                         statusText: statusText,
                         savedURL: nil,
                         on: screen,
@@ -1038,6 +1584,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         thumbnail: thumb,
                         pixelSize: pixelSize,
                         backingFileURL: tempURL,
+                        captureRect: isFullScreen ? nil : screenRect,
                         statusText: statusText,
                         savedURL: nil,
                         on: screen,
@@ -1154,6 +1701,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             thumbnail: thumb,
                             pixelSize: pixelSize,
                             backingFileURL: res.tempFileURL,
+                            captureRect: screenRect,
                             statusText: status,
                             savedURL: res.savedURL,
                             on: screen,
@@ -1192,6 +1740,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             thumbnail: thumb,
                             pixelSize: pixelSize,
                             backingFileURL: res.tempFileURL,
+                            captureRect: screenRect,
                             statusText: status,
                             savedURL: res.savedURL,
                             on: screen,
@@ -1334,7 +1883,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func toggleCopyOnSave() { prefs.copyOnSave.toggle() }
     @objc private func toggleQuickPreview() { prefs.showQuickPreview.toggle() }
+    @objc private func toggleSecretShield() { prefs.secretShieldEnabled.toggle() }
     @objc private func toggleSoundFX() { prefs.playSound.toggle() }
+
+    @objc private func unlockGhostPins() {
+        PinManager.shared.unlockAllGhostPins()
+        ToastHUD.shared.show(
+            message: L10n.text(en: "Ghost overlay pins unlocked", tr: "Hayalet sabitlemeler kilitten çıkarıldı"),
+            symbolName: "lock.open",
+            accent: .info
+        )
+    }
 
     @objc private func closeAllPins() {
         PinManager.shared.closeAll()

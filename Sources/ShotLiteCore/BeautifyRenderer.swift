@@ -37,6 +37,9 @@ public enum BeautifyPreset: String, CaseIterable, Sendable, Equatable, Codable {
         public static func == (lhs: Palette, rhs: Palette) -> Bool {
             lhs.baseStart == rhs.baseStart &&
             lhs.baseEnd == rhs.baseEnd &&
+            lhs.orb1 == rhs.orb1 &&
+            lhs.orb2 == rhs.orb2 &&
+            lhs.orb3 == rhs.orb3 &&
             lhs.isLightSurface == rhs.isLightSurface
         }
     }

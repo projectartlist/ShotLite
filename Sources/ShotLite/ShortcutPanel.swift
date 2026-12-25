@@ -2,7 +2,7 @@ import AppKit
 import QuartzCore
 import ShotLiteCore
 
-/// Polished on-demand multi-shortcut recorder panel with live keycap rendering & 1-click presets.
+/// Clean Neutral Carbon multi-shortcut recorder panel with crisp keycaps & 1-click presets.
 /// Allocated strictly when opened and destroyed completely on close (0 KB idle RAM).
 @MainActor
 final class ShortcutPanelController: NSObject, NSWindowDelegate {
@@ -57,8 +57,8 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
         self.onChange = onChange
         self.onClose = onClose
 
-        let width: CGFloat = 396
-        let height: CGFloat = 258
+        let width: CGFloat = 392
+        let height: CGFloat = 252
 
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: width, height: height),
@@ -66,7 +66,7 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.title = L10n.text(en: "ShotLite Shortcuts", tr: "ShotLite Kısayolları")
+        panel.title = L10n.text(en: "Shortcuts", tr: "Kısayollar")
         panel.titlebarAppearsTransparent = true
         panel.isFloatingPanel = true
         panel.level = .floating
@@ -75,17 +75,9 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
         panel.delegate = self
         panel.center()
 
-        let bg = NSVisualEffectView(frame: NSRect(x: 0, y: 0, width: width, height: height))
-        bg.material = .hudWindow
-        bg.blendingMode = .behindWindow
-        bg.state = .active
-        bg.appearance = NSAppearance(named: .darkAqua)
-
-        let obsidianTint = NSView(frame: bg.bounds)
-        obsidianTint.autoresizingMask = [.width, .height]
-        obsidianTint.wantsLayer = true
-        obsidianTint.layer?.backgroundColor = NSColor(srgbRed: 0.082, green: 0.088, blue: 0.106, alpha: 0.93).cgColor
-        bg.addSubview(obsidianTint)
+        let bg = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        bg.wantsLayer = true
+        bg.layer?.backgroundColor = StudioTheme.canvas.cgColor
 
         let segmented = NSSegmentedControl(
             labels: ShortcutTarget.allCases.map(\.title),
@@ -98,38 +90,38 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
         self.targetSelector = segmented
 
         let instruction = NSTextField(labelWithString: L10n.text(
-            en: "Press a new key combination (or pick a preset below):",
-            tr: "Yeni tuş kombinasyonuna basın (veya alttan hazır seçin):"
+            en: "Press a key combination or choose a preset:",
+            tr: "Bir tuş kombinasyonuna basın veya hazır seçin:"
         ))
-        instruction.font = NSFont.systemFont(ofSize: 12, weight: .medium)
-        instruction.textColor = NSColor.white.withAlphaComponent(0.78)
+        instruction.font = NSFont.systemFont(ofSize: 12, weight: .regular)
+        instruction.textColor = StudioTheme.textSecondary
         instruction.alignment = .center
         instruction.translatesAutoresizingMaskIntoConstraints = false
 
         let keyBox = NSView()
         keyBox.wantsLayer = true
-        keyBox.layer?.cornerRadius = 12
-        keyBox.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.08).cgColor
+        keyBox.layer?.cornerRadius = 10
+        keyBox.layer?.cornerCurve = .continuous
+        keyBox.layer?.backgroundColor = StudioTheme.recessed.cgColor
         keyBox.layer?.borderWidth = 1.0
-        keyBox.layer?.borderColor = NSColor(srgbRed: 0.20, green: 0.65, blue: 1.0, alpha: 0.55).cgColor
+        keyBox.layer?.borderColor = StudioTheme.hairlineStrong.cgColor
         keyBox.translatesAutoresizingMaskIntoConstraints = false
         self.keycapBox = keyBox
 
         let capStack = NSStackView()
         capStack.orientation = .horizontal
         capStack.alignment = .centerY
-        capStack.spacing = 8
+        capStack.spacing = 6
         capStack.translatesAutoresizingMaskIntoConstraints = false
         keyBox.addSubview(capStack)
         self.keycapStack = capStack
 
-        let legend = NSTextField(labelWithString: "⌥ Option (Alt)   ·   ⇧ Shift   ·   ⌘ Command   ·   ⌃ Control")
+        let legend = NSTextField(labelWithString: "⌥ Option  ·  ⇧ Shift  ·  ⌘ Command  ·  ⌃ Control")
         legend.font = NSFont.systemFont(ofSize: 10.5, weight: .regular)
-        legend.textColor = NSColor.white.withAlphaComponent(0.48)
+        legend.textColor = StudioTheme.textTertiary
         legend.alignment = .center
         legend.translatesAutoresizingMaskIntoConstraints = false
 
-        // 1-click quick preset buttons
         let presetSpecs: [(String, HotKeySpec)] = [
             ("⌥⇧A", HotKeySpec(keyCode: 0, carbonModifiers: HotKeySpec.optionMask | HotKeySpec.shiftMask)),
             ("⌘⇧2", HotKeySpec(keyCode: 19, carbonModifiers: HotKeySpec.cmdMask | HotKeySpec.shiftMask)),
@@ -137,16 +129,16 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
             ("⌥⌘A", HotKeySpec(keyCode: 0, carbonModifiers: HotKeySpec.optionMask | HotKeySpec.cmdMask)),
         ]
         var presetButtons: [NSView] = []
-        let presetTag = NSTextField(labelWithString: L10n.text(en: "Quick:", tr: "Hızlı:"))
+        let presetTag = NSTextField(labelWithString: L10n.text(en: "Presets:", tr: "Hazır:"))
         presetTag.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        presetTag.textColor = NSColor.white.withAlphaComponent(0.56)
+        presetTag.textColor = StudioTheme.textTertiary
         presetButtons.append(presetTag)
 
         for (idx, item) in presetSpecs.enumerated() {
             let btn = NSButton(title: item.0, target: self, action: #selector(presetTapped(_:)))
             btn.tag = idx
             btn.bezelStyle = .recessed
-            btn.font = NSFont.monospacedSystemFont(ofSize: 11.5, weight: .semibold)
+            btn.font = NSFont.monospacedSystemFont(ofSize: 11, weight: .medium)
             presetButtons.append(btn)
         }
         let presetRow = NSStackView(views: presetButtons)
@@ -156,11 +148,11 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
         presetRow.translatesAutoresizingMaskIntoConstraints = false
 
         let status = NSTextField(labelWithString: L10n.text(
-            en: "● Listening for shortcut — press keys to save",
-            tr: "● Kısayol dinleniyor — kaydetmek için tuşlara basın"
+            en: "Ready — press keys to bind",
+            tr: "Hazır — atamak için tuşlara basın"
         ))
         status.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        status.textColor = NSColor(srgbRed: 0.30, green: 0.85, blue: 0.45, alpha: 0.92)
+        status.textColor = StudioTheme.textSecondary
         status.alignment = .center
         status.translatesAutoresizingMaskIntoConstraints = false
         self.statusLabel = status
@@ -198,18 +190,18 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
 
             keyBox.topAnchor.constraint(equalTo: instruction.bottomAnchor, constant: 10),
             keyBox.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
-            keyBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 186),
-            keyBox.heightAnchor.constraint(equalToConstant: 48),
+            keyBox.widthAnchor.constraint(greaterThanOrEqualToConstant: 184),
+            keyBox.heightAnchor.constraint(equalToConstant: 46),
 
             capStack.centerXAnchor.constraint(equalTo: keyBox.centerXAnchor),
             capStack.centerYAnchor.constraint(equalTo: keyBox.centerYAnchor),
-            capStack.leadingAnchor.constraint(greaterThanOrEqualTo: keyBox.leadingAnchor, constant: 16),
-            capStack.trailingAnchor.constraint(lessThanOrEqualTo: keyBox.trailingAnchor, constant: -16),
+            capStack.leadingAnchor.constraint(greaterThanOrEqualTo: keyBox.leadingAnchor, constant: 14),
+            capStack.trailingAnchor.constraint(lessThanOrEqualTo: keyBox.trailingAnchor, constant: -14),
 
             legend.topAnchor.constraint(equalTo: keyBox.bottomAnchor, constant: 7),
             legend.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
 
-            presetRow.topAnchor.constraint(equalTo: legend.bottomAnchor, constant: 11),
+            presetRow.topAnchor.constraint(equalTo: legend.bottomAnchor, constant: 10),
             presetRow.centerXAnchor.constraint(equalTo: bg.centerXAnchor),
 
             status.topAnchor.constraint(equalTo: presetRow.bottomAnchor, constant: 9),
@@ -254,29 +246,30 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
 
         if animatePulse, let box = keycapBox, let layer = box.layer {
             box.layoutSubtreeIfNeeded()
-            Motion.animateSpringBounce(layer, bounds: box.bounds, peakScale: 1.07)
+            Motion.animateSpringBounce(layer, bounds: box.bounds, peakScale: 1.03)
         }
     }
 
     private func makeKeycapView(_ token: String) -> NSView {
         let cap = NSView()
         cap.wantsLayer = true
-        cap.layer?.cornerRadius = 7
-        cap.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
-        cap.layer?.borderWidth = 0.85
-        cap.layer?.borderColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        cap.layer?.cornerRadius = 6
+        cap.layer?.cornerCurve = .continuous
+        cap.layer?.backgroundColor = StudioTheme.elevated.cgColor
+        cap.layer?.borderWidth = 0.75
+        cap.layer?.borderColor = StudioTheme.hairlineStrong.cgColor
         cap.translatesAutoresizingMaskIntoConstraints = false
 
         let label = NSTextField(labelWithString: token)
-        label.font = NSFont.monospacedSystemFont(ofSize: 16, weight: .bold)
-        label.textColor = .white
+        label.font = NSFont.monospacedSystemFont(ofSize: 15, weight: .semibold)
+        label.textColor = StudioTheme.textPrimary
         label.alignment = .center
         label.translatesAutoresizingMaskIntoConstraints = false
         cap.addSubview(label)
 
         NSLayoutConstraint.activate([
-            cap.widthAnchor.constraint(greaterThanOrEqualToConstant: 32),
-            cap.heightAnchor.constraint(equalToConstant: 32),
+            cap.widthAnchor.constraint(greaterThanOrEqualToConstant: 30),
+            cap.heightAnchor.constraint(equalToConstant: 30),
             label.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: 8),
             label.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -8),
             label.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
@@ -290,27 +283,26 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
             currentSpecs[selectedTarget] = spec
             refreshKeycaps(animatePulse: true)
             statusLabel?.stringValue = L10n.text(
-                en: "✓ \(selectedTarget.title) saved: \(spec.displayString)",
-                tr: "✓ \(selectedTarget.title) kaydedildi: \(spec.displayString)"
+                en: "Saved \(selectedTarget.title): \(spec.displayString)",
+                tr: "\(selectedTarget.title) kaydedildi: \(spec.displayString)"
             )
-            statusLabel?.textColor = NSColor(srgbRed: 0.25, green: 0.88, blue: 0.45, alpha: 1.0)
+            statusLabel?.textColor = StudioTheme.emerald
         } else {
             NSSound.beep()
             statusLabel?.stringValue = L10n.text(
-                en: "⚠ \(spec.displayString) is already used by another app",
-                tr: "⚠ \(spec.displayString) başka bir uygulama tarafından kullanılıyor"
+                en: "\(spec.displayString) is already used by another app",
+                tr: "\(spec.displayString) başka bir uygulama tarafından kullanılıyor"
             )
-            statusLabel?.textColor = NSColor(srgbRed: 1.0, green: 0.78, blue: 0.15, alpha: 1.0)
+            statusLabel?.textColor = StudioTheme.amber
         }
     }
 
     private func handleRecordedKey(_ event: NSEvent) -> NSEvent? {
-        if event.keyCode == 53 { // Escape closes without changing
+        if event.keyCode == 53 {
             closePanel()
             return nil
         }
 
-        // Ignore pure modifier presses
         let pureModifiers: Set<UInt16> = [54, 55, 56, 57, 58, 59, 60, 61, 62, 63]
         if pureModifiers.contains(event.keyCode) {
             return nil
@@ -323,15 +315,14 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
         if flags.contains(.option)  { carbon |= HotKeySpec.optionMask }
         if flags.contains(.control) { carbon |= HotKeySpec.controlMask }
 
-        // Require at least one primary modifier (⌘, ⌥, or ⌃) so normal typing isn't hijacked.
         let hasPrimaryMod = (carbon & (HotKeySpec.cmdMask | HotKeySpec.optionMask | HotKeySpec.controlMask)) != 0
         guard hasPrimaryMod else {
             NSSound.beep()
             statusLabel?.stringValue = L10n.text(
-                en: "⚠ Include at least one ⌘, ⌥, or ⌃ modifier key",
-                tr: "⚠ En az bir ⌘, ⌥ veya ⌃ tuşu ekleyin"
+                en: "Include at least one ⌘, ⌥, or ⌃ modifier key",
+                tr: "En az bir ⌘, ⌥ veya ⌃ tuşu ekleyin"
             )
-            statusLabel?.textColor = NSColor(srgbRed: 1.0, green: 0.78, blue: 0.15, alpha: 1.0)
+            statusLabel?.textColor = StudioTheme.amber
             return nil
         }
 
@@ -345,10 +336,10 @@ final class ShortcutPanelController: NSObject, NSWindowDelegate {
             selectedTarget = next
             refreshKeycaps(animatePulse: false)
             statusLabel?.stringValue = L10n.text(
-                en: "● Press keys for \(next.title)",
-                tr: "● \(next.title) için tuşlara basın"
+                en: "Press keys for \(next.title)",
+                tr: "\(next.title) için tuşlara basın"
             )
-            statusLabel?.textColor = NSColor(srgbRed: 0.35, green: 0.80, blue: 1.0, alpha: 0.95)
+            statusLabel?.textColor = StudioTheme.textSecondary
         }
     }
 

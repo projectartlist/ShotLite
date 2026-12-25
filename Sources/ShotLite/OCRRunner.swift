@@ -23,6 +23,17 @@ enum OCRError: Error, LocalizedError {
 /// buffers never enter or linger in the main `ShotLite` menu bar process.
 enum OCRRunner {
     static func recognizeText(from image: CGImage) async throws -> String {
+        let outData = try await runWorker(image: image, arguments: [])
+        return (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func recognizeBoxes(from image: CGImage) async throws -> [OCRLineBox] {
+        let outData = try await runWorker(image: image, arguments: ["--boxes"])
+        guard !outData.isEmpty else { return [] }
+        return try JSONDecoder().decode([OCRLineBox].self, from: outData)
+    }
+
+    private static func runWorker(image: CGImage, arguments: [String]) async throws -> Data {
         guard let helperURL = resolveHelperURL() else {
             throw OCRError.helperNotFound
         }
@@ -36,6 +47,7 @@ enum OCRRunner {
 
             let process = Process()
             process.executableURL = helperURL
+            process.arguments = arguments
 
             let stdinPipe = Pipe()
             let stdoutPipe = Pipe()
@@ -62,7 +74,7 @@ enum OCRRunner {
                 throw OCRError.executionFailed(errText)
             }
 
-            return (String(data: outData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return outData
         }.value
     }
 

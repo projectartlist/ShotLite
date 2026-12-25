@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new native workflow enhancement within ShotLite's zero-dependency budget
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Workflow Problem
+      description: What developer, design, or daily capture problem are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe how the interaction should feel in native macOS / Neutral Carbon UI without adding third-party dependencies or idle RAM overhead.
+    validations:
+      required: true

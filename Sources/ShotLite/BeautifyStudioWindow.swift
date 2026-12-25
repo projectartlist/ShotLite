@@ -175,31 +175,29 @@ private final class PresetSwatchTile: NSView {
         isHovered = bounds.contains(pt)
         updateVisuals(animated: true)
         if shouldFire {
-            Motion.animateSpringBounce(layer, bounds: bounds, peakScale: 1.07)
+            Motion.animateSpringBounce(layer, bounds: bounds, peakScale: 1.03)
             onSelect?(preset)
         }
     }
 
     private func updateVisuals(animated: Bool) {
-        let scale: CGFloat = isPressed ? 0.93 : (isHovered ? 1.04 : 1.0)
+        let scale: CGFloat = isPressed ? 0.96 : (isHovered ? 1.015 : 1.0)
         let transform = (scale == 1.0)
             ? CATransform3DIdentity
             : Motion.centeredScaleTransform(scale, in: bounds)
 
         CATransaction.begin()
-        CATransaction.setAnimationDuration(animated ? 0.14 : 0.0)
-        CATransaction.setAnimationTimingFunction(isHovered ? Motion.elasticOut : Motion.snappyOut)
+        CATransaction.setAnimationDuration(animated ? 0.12 : 0.0)
+        CATransaction.setAnimationTimingFunction(Motion.snappyOut)
         layer?.transform = transform
-        previewLayer.borderWidth = isSelected ? 2.2 : (isHovered ? 1.4 : 0.9)
+        previewLayer.borderWidth = isSelected ? 2.0 : (isHovered ? 1.2 : 0.85)
         previewLayer.borderColor = isSelected
             ? NSColor.white.cgColor
-            : NSColor.white.withAlphaComponent(isHovered ? 0.65 : 0.24).cgColor
-        layer?.shadowColor = isSelected
-            ? NSColor(srgbRed: 0.22, green: 0.72, blue: 1.0, alpha: 1.0).cgColor
-            : NSColor.black.cgColor
-        layer?.shadowOpacity = isSelected ? 0.65 : (isHovered ? 0.35 : 0.18)
-        layer?.shadowRadius = isSelected ? 9 : 4
-        layer?.shadowOffset = CGSize(width: 0, height: -2)
+            : NSColor.white.withAlphaComponent(isHovered ? 0.50 : 0.18).cgColor
+        layer?.shadowColor = NSColor.black.cgColor
+        layer?.shadowOpacity = isSelected ? 0.36 : (isHovered ? 0.24 : 0.12)
+        layer?.shadowRadius = isSelected ? 5 : 3
+        layer?.shadowOffset = CGSize(width: 0, height: -1.5)
         CATransaction.commit()
 
         checkBadge.isHidden = !(isSelected || preset == .adaptive)
@@ -222,7 +220,7 @@ private final class PresetSwatchTile: NSView {
 private final class BeautifyPreviewCanvas: NSView {
     private static let dotPatternColor: CGColor = {
         let tile = NSImage(size: NSSize(width: 18, height: 18), flipped: false) { _ in
-            NSColor.white.withAlphaComponent(0.055).setFill()
+            NSColor.white.withAlphaComponent(0.04).setFill()
             NSBezierPath(rect: NSRect(x: 8.25, y: 8.25, width: 1.5, height: 1.5)).fill()
             return true
         }
@@ -249,11 +247,12 @@ private final class BeautifyPreviewCanvas: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.cornerRadius = 14
+        layer?.cornerRadius = 12
+        layer?.cornerCurve = .continuous
         layer?.masksToBounds = true
-        layer?.backgroundColor = NSColor(srgbRed: 0.04, green: 0.05, blue: 0.08, alpha: 0.52).cgColor
-        layer?.borderWidth = 0.85
-        layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        layer?.backgroundColor = StudioTheme.recessed.cgColor
+        layer?.borderWidth = 1.0
+        layer?.borderColor = StudioTheme.hairline.cgColor
 
         let noActions: [String: CAAction] = [
             "bounds": NSNull(),
@@ -283,7 +282,7 @@ private final class BeautifyPreviewCanvas: NSView {
         previewImageLayer.minificationFilter = .trilinear
         previewImageLayer.magnificationFilter = .linear
         previewImageLayer.borderWidth = 0.85
-        previewImageLayer.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        previewImageLayer.borderColor = StudioTheme.hairlineStrong.cgColor
         previewImageLayer.actions = noActions
         previewImageLayer.isHidden = true
         layer?.addSublayer(previewImageLayer)
@@ -436,38 +435,25 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
         win.isReleasedWhenClosed = false
         win.colorSpace = .sRGB
         win.depthLimit = .twentyfourBitRGB
+        win.backgroundColor = StudioTheme.canvas
         win.appearance = NSAppearance(named: .darkAqua)
         win.delegate = self
         win.onKeyAction = { [weak self] event in self?.handleKeyEvent(event) ?? false }
 
         let rootHost = NSView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
         rootHost.wantsLayer = true
-        rootHost.layer?.backgroundColor = NSColor(srgbRed: 0.082, green: 0.088, blue: 0.106, alpha: 0.93).cgColor
-        rootHost.translatesAutoresizingMaskIntoConstraints = false
-
-        let vev = NSVisualEffectView(frame: NSRect(origin: .zero, size: NSSize(width: width, height: height)))
-        vev.material = .hudWindow
-        vev.blendingMode = .behindWindow
-        vev.state = .active
-        vev.appearance = NSAppearance(named: .darkAqua)
-        vev.addSubview(rootHost)
-        NSLayoutConstraint.activate([
-            rootHost.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
-            rootHost.trailingAnchor.constraint(equalTo: vev.trailingAnchor),
-            rootHost.topAnchor.constraint(equalTo: vev.topAnchor),
-            rootHost.bottomAnchor.constraint(equalTo: vev.bottomAnchor),
-        ])
-        let surface: NSView = vev
+        rootHost.layer?.backgroundColor = StudioTheme.canvas.cgColor
+        let surface: NSView = rootHost
 
         // Top studio header strip (inside titlebar zone)
         let titleBadge = NSTextField(labelWithString: L10n.text(en: "Beautify Studio", tr: "Stüdyo Güzelleştir"))
-        titleBadge.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
-        titleBadge.textColor = .white
+        titleBadge.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        titleBadge.textColor = StudioTheme.textPrimary
         titleBadge.translatesAutoresizingMaskIntoConstraints = false
 
         let outBadge = NSTextField(labelWithString: "")
         outBadge.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        outBadge.textColor = NSColor.white.withAlphaComponent(0.64)
+        outBadge.textColor = StudioTheme.textSecondary
         outBadge.translatesAutoresizingMaskIntoConstraints = false
         self.outputBadgeLabel = outBadge
 
@@ -522,10 +508,11 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
     private func buildSidebar() -> NSView {
         let card = NSView()
         card.wantsLayer = true
-        card.layer?.cornerRadius = 14
-        card.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.06).cgColor
-        card.layer?.borderWidth = 0.75
-        card.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        card.layer?.cornerRadius = 12
+        card.layer?.cornerCurve = .continuous
+        card.layer?.backgroundColor = StudioTheme.elevated.cgColor
+        card.layer?.borderWidth = 1.0
+        card.layer?.borderColor = StudioTheme.hairline.cgColor
 
         let stack = NSStackView()
         stack.orientation = .vertical
@@ -676,7 +663,7 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
             tr: "Enter: Kopyala · ⌘S: Kaydet · P: Sabitle · Esc: Kapat"
         ))
         hintLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        hintLabel.textColor = NSColor.white.withAlphaComponent(0.46)
+        hintLabel.textColor = StudioTheme.textTertiary
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
         let spacer = NSView()
@@ -731,7 +718,7 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
     private func makeSectionHeader(_ text: String) -> NSTextField {
         let label = NSTextField(labelWithString: text)
         label.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
-        label.textColor = NSColor.white.withAlphaComponent(0.62)
+        label.textColor = StudioTheme.textSecondary
         return label
     }
 
@@ -744,11 +731,11 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
     ) -> (NSView, NSSlider, NSTextField) {
         let nameLabel = NSTextField(labelWithString: title)
         nameLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        nameLabel.textColor = NSColor.white.withAlphaComponent(0.86)
+        nameLabel.textColor = StudioTheme.textPrimary
 
         let valLabel = NSTextField(labelWithString: "")
-        valLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        valLabel.textColor = NSColor(srgbRed: 0.36, green: 0.80, blue: 1.0, alpha: 0.96)
+        valLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        valLabel.textColor = StudioTheme.textSecondary
         valLabel.alignment = .right
 
         let spacer = NSView()
@@ -780,10 +767,10 @@ private final class BeautifyStudioWindowController: NSObject, NSWindowDelegate {
             Motion.animateSpringPopIn(
                 rootLayer,
                 bounds: bounds,
-                fromYOffset: -12,
-                fromScale: 0.94,
-                stiffness: 340,
-                damping: 22
+                fromYOffset: -6,
+                fromScale: 0.97,
+                stiffness: 440,
+                damping: 32
             )
         }
     }

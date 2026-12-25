@@ -10,7 +10,7 @@ enum ToastAccent {
     case swatch(CGColor)
 }
 
-/// Minimal non-activating glass HUD pill with spring-physics entrance and glowing status badge.
+/// Minimal matte Neutral Carbon HUD pill.
 /// Destroys its panel completely after hiding so idle RAM remains 0 KB.
 @MainActor
 final class ToastHUD {
@@ -34,12 +34,12 @@ final class ToastHUD {
 
         let contentHost = NSView()
         contentHost.wantsLayer = true
-        contentHost.layer?.cornerRadius = 19.5
-        contentHost.layer?.cornerCurve = .circular
+        contentHost.layer?.cornerRadius = 18.0
+        contentHost.layer?.cornerCurve = .continuous
         contentHost.layer?.masksToBounds = true
-        contentHost.layer?.backgroundColor = NSColor(srgbRed: 0.082, green: 0.088, blue: 0.106, alpha: 0.93).cgColor
+        contentHost.layer?.backgroundColor = StudioTheme.hudSurface.cgColor
         contentHost.layer?.borderWidth = 0.75
-        contentHost.layer?.borderColor = borderColor(for: accent)
+        contentHost.layer?.borderColor = StudioTheme.hairlineStrong.cgColor
         contentHost.translatesAutoresizingMaskIntoConstraints = false
 
         let vev = NSVisualEffectView()
@@ -47,7 +47,7 @@ final class ToastHUD {
         vev.blendingMode = .behindWindow
         vev.state = .active
         vev.appearance = NSAppearance(named: .darkAqua)
-        vev.maskImage = GlassDockContainer.makeRoundedMaskImage(cornerRadius: 19.5)
+        vev.maskImage = GlassDockContainer.makeRoundedMaskImage(cornerRadius: 18.0)
         vev.addSubview(contentHost)
         NSLayoutConstraint.activate([
             contentHost.leadingAnchor.constraint(equalTo: vev.leadingAnchor),
@@ -55,25 +55,20 @@ final class ToastHUD {
             contentHost.topAnchor.constraint(equalTo: vev.topAnchor),
             contentHost.bottomAnchor.constraint(equalTo: vev.bottomAnchor),
         ])
-        let container: NSView = vev
 
         let leadingView: NSView
         switch accent {
         case .swatch(let color):
             let swatch = NSView()
             swatch.wantsLayer = true
-            swatch.layer?.cornerRadius = 8
+            swatch.layer?.cornerRadius = 7
             swatch.layer?.backgroundColor = color
-            swatch.layer?.borderWidth = 1.5
-            swatch.layer?.borderColor = NSColor.white.withAlphaComponent(0.90).cgColor
-            swatch.layer?.shadowColor = color
-            swatch.layer?.shadowOpacity = 0.75
-            swatch.layer?.shadowRadius = 6
-            swatch.layer?.shadowOffset = .zero
+            swatch.layer?.borderWidth = 1.0
+            swatch.layer?.borderColor = NSColor.white.withAlphaComponent(0.75).cgColor
             swatch.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                swatch.widthAnchor.constraint(equalToConstant: 16),
-                swatch.heightAnchor.constraint(equalToConstant: 16),
+                swatch.widthAnchor.constraint(equalToConstant: 14),
+                swatch.heightAnchor.constraint(equalToConstant: 14),
             ])
             leadingView = swatch
 
@@ -81,28 +76,23 @@ final class ToastHUD {
             let tint = tintColor(for: accent)
             let iconView = NSImageView()
             if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil) {
-                let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold)
+                let cfg = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
                 iconView.image = sym.withSymbolConfiguration(cfg)
             }
             iconView.imageAlignment = .alignCenter
             iconView.imageScaling = .scaleProportionallyDown
             iconView.contentTintColor = tint
-            iconView.wantsLayer = true
-            iconView.layer?.shadowColor = tint.cgColor
-            iconView.layer?.shadowOpacity = 0.65
-            iconView.layer?.shadowRadius = 6
-            iconView.layer?.shadowOffset = .zero
             iconView.translatesAutoresizingMaskIntoConstraints = false
             NSLayoutConstraint.activate([
-                iconView.widthAnchor.constraint(equalToConstant: 19),
-                iconView.heightAnchor.constraint(equalToConstant: 19),
+                iconView.widthAnchor.constraint(equalToConstant: 17),
+                iconView.heightAnchor.constraint(equalToConstant: 17),
             ])
             leadingView = iconView
         }
 
         let label = NSTextField(labelWithString: message)
-        label.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
-        label.textColor = .white
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = StudioTheme.textPrimary
         label.lineBreakMode = .byTruncatingMiddle
         label.translatesAutoresizingMaskIntoConstraints = false
 
@@ -114,21 +104,21 @@ final class ToastHUD {
 
         contentHost.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 14),
-            stack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 9),
-            stack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -9),
+            stack.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor, constant: 13),
+            stack.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor, constant: -15),
+            stack.topAnchor.constraint(equalTo: contentHost.topAnchor, constant: 8),
+            stack.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor, constant: -8),
         ])
 
         contentHost.layoutSubtreeIfNeeded()
         let fitting = contentHost.fittingSize
-        let width = min(max(180, ceil(fitting.width)), 500)
-        let height = max(39, ceil(fitting.height))
+        let width = min(max(168, ceil(fitting.width)), 480)
+        let height = max(36, ceil(fitting.height))
 
         let visible = targetScreen.visibleFrame
         let targetOrigin = NSPoint(
             x: floor(visible.midX - width / 2),
-            y: floor(visible.maxY - height - 28)
+            y: floor(visible.maxY - height - 26)
         )
         let targetFrame = NSRect(origin: targetOrigin, size: NSSize(width: width, height: height))
 
@@ -146,26 +136,26 @@ final class ToastHUD {
         hud.ignoresMouseEvents = true
         hud.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         hud.isReleasedWhenClosed = false
-        hud.contentView = container
+        hud.contentView = vev
 
         self.panel = hud
         hud.orderFrontRegardless()
 
-        container.layoutSubtreeIfNeeded()
+        vev.layoutSubtreeIfNeeded()
         Motion.animateSpringPopIn(
-            container.layer,
-            bounds: container.bounds,
-            fromYOffset: 22,
-            fromScale: 0.80,
-            stiffness: 350,
-            damping: 18
+            vev.layer,
+            bounds: vev.bounds,
+            fromYOffset: 10,
+            fromScale: 0.94,
+            stiffness: 440,
+            damping: 32
         )
 
         let workItem = DispatchWorkItem { [weak self] in
             self?.fadeOutAndDestroy()
         }
         dismissWorkItem = workItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.80, execute: workItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.85, execute: workItem)
     }
 
     func dismissImmediately() {
@@ -184,15 +174,15 @@ final class ToastHUD {
         if let layer = currentPanel.contentView?.layer {
             let slide = CABasicAnimation(keyPath: "transform.translation.y")
             slide.fromValue = 0.0
-            slide.toValue = 10.0
-            slide.duration = 0.22
+            slide.toValue = 8.0
+            slide.duration = 0.18
             slide.timingFunction = Motion.smoothOut
             slide.fillMode = .forwards
             slide.isRemovedOnCompletion = false
             layer.add(slide, forKey: "shotlite.toastExit")
         }
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
+            ctx.duration = 0.18
             ctx.timingFunction = Motion.smoothOut
             currentPanel.animator().alphaValue = 0.0
         }, completionHandler: { [weak self] in
@@ -209,21 +199,11 @@ final class ToastHUD {
 
     private func tintColor(for accent: ToastAccent) -> NSColor {
         switch accent {
-        case .success: return NSColor(srgbRed: 0.20, green: 0.86, blue: 0.40, alpha: 1.0)
-        case .info:    return NSColor(srgbRed: 0.22, green: 0.84, blue: 1.0, alpha: 1.0)
-        case .warning: return NSColor(srgbRed: 1.0, green: 0.80, blue: 0.08, alpha: 1.0)
-        case .error:   return NSColor(srgbRed: 1.0, green: 0.30, blue: 0.25, alpha: 1.0)
-        case .swatch:  return .white
-        }
-    }
-
-    private func borderColor(for accent: ToastAccent) -> CGColor {
-        switch accent {
-        case .success: return NSColor(srgbRed: 0.20, green: 0.86, blue: 0.40, alpha: 0.34).cgColor
-        case .info:    return NSColor(srgbRed: 0.22, green: 0.84, blue: 1.0, alpha: 0.34).cgColor
-        case .warning: return NSColor(srgbRed: 1.0, green: 0.80, blue: 0.08, alpha: 0.38).cgColor
-        case .error:   return NSColor(srgbRed: 1.0, green: 0.30, blue: 0.25, alpha: 0.38).cgColor
-        case .swatch:  return NSColor.white.withAlphaComponent(0.28).cgColor
+        case .success: return StudioTheme.emerald
+        case .info:    return StudioTheme.accent
+        case .warning: return StudioTheme.amber
+        case .error:   return StudioTheme.vermilion
+        case .swatch:  return StudioTheme.textPrimary
         }
     }
 }
@@ -252,11 +232,11 @@ final class CountdownHUD {
         }
         self.onComplete = completion
 
-        let size: CGFloat = 112
+        let size: CGFloat = 104
         let visible = targetScreen.visibleFrame
         let frame = NSRect(
             x: floor(visible.midX - size / 2),
-            y: floor(visible.midY - size / 2 + 40),
+            y: floor(visible.midY - size / 2 + 36),
             width: size,
             height: size
         )
@@ -281,9 +261,9 @@ final class CountdownHUD {
         host.layer?.cornerRadius = size / 2
         host.layer?.cornerCurve = .circular
         host.layer?.masksToBounds = true
-        host.layer?.backgroundColor = NSColor(srgbRed: 0.082, green: 0.088, blue: 0.106, alpha: 0.93).cgColor
-        host.layer?.borderWidth = 0.85
-        host.layer?.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        host.layer?.backgroundColor = StudioTheme.hudSurface.cgColor
+        host.layer?.borderWidth = 0.75
+        host.layer?.borderColor = StudioTheme.hairlineStrong.cgColor
 
         let vev = NSVisualEffectView(frame: NSRect(origin: .zero, size: frame.size))
         vev.material = .hudWindow
@@ -292,9 +272,8 @@ final class CountdownHUD {
         vev.appearance = NSAppearance(named: .darkAqua)
         vev.maskImage = GlassDockContainer.makeRoundedMaskImage(cornerRadius: size / 2)
         vev.addSubview(host)
-        let glass: NSView = vev
 
-        let ring = CAShapeLayer()
+        let track = CAShapeLayer()
         let circlePath = CGMutablePath()
         circlePath.addArc(
             center: CGPoint(x: size / 2, y: size / 2),
@@ -303,21 +282,24 @@ final class CountdownHUD {
             endAngle: .pi / 2 - .pi * 2,
             clockwise: true
         )
+        track.path = circlePath
+        track.fillColor = NSColor.clear.cgColor
+        track.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        track.lineWidth = 3.0
+        host.layer?.addSublayer(track)
+
+        let ring = CAShapeLayer()
         ring.path = circlePath
         ring.fillColor = NSColor.clear.cgColor
-        ring.strokeColor = NSColor(srgbRed: 0.14, green: 0.68, blue: 1.0, alpha: 0.96).cgColor
-        ring.lineWidth = 4.0
+        ring.strokeColor = StudioTheme.textPrimary.withAlphaComponent(0.92).cgColor
+        ring.lineWidth = 3.0
         ring.lineCap = .round
-        ring.shadowColor = NSColor(srgbRed: 0.14, green: 0.68, blue: 1.0, alpha: 1.0).cgColor
-        ring.shadowOpacity = 0.75
-        ring.shadowRadius = 8
-        ring.shadowOffset = .zero
         host.layer?.addSublayer(ring)
         self.ringLayer = ring
 
         let digit = NSTextField(labelWithString: "\(seconds)")
-        digit.font = NSFont.monospacedDigitSystemFont(ofSize: 44, weight: .bold)
-        digit.textColor = .white
+        digit.font = NSFont.monospacedDigitSystemFont(ofSize: 40, weight: .semibold)
+        digit.textColor = StudioTheme.textPrimary
         digit.alignment = .center
         digit.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(digit)
@@ -328,11 +310,11 @@ final class CountdownHUD {
             digit.centerYAnchor.constraint(equalTo: host.centerYAnchor),
         ])
 
-        hud.contentView = glass
+        hud.contentView = vev
         self.panel = hud
         hud.orderFrontRegardless()
 
-        Motion.animateSpringPopIn(glass.layer, bounds: glass.bounds, fromYOffset: 0, fromScale: 0.65)
+        Motion.animateSpringPopIn(vev.layer, bounds: vev.bounds, fromYOffset: 0, fromScale: 0.90)
         tick(remaining: seconds)
     }
 
@@ -350,7 +332,7 @@ final class CountdownHUD {
         SoundFX.playTick()
         digitLabel?.stringValue = "\(remaining)"
         if let labelLayer = digitLabel?.layer, let bounds = digitLabel?.bounds {
-            Motion.animateSpringBounce(labelLayer, bounds: bounds, peakScale: 1.28)
+            Motion.animateSpringBounce(labelLayer, bounds: bounds, peakScale: 1.04)
         }
         if let ring = ringLayer {
             ring.removeAllAnimations()

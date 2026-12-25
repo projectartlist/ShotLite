@@ -14,11 +14,15 @@ final class Preferences {
     private var cachedCopyOnSave: Bool?
     private var cachedShowQuickPreview: Bool?
     private var cachedPlaySound: Bool?
+    private var cachedSecretShieldEnabled: Bool?
     private var cachedAreaHotKey: HotKeySpec?
     private var cachedFullScreenHotKey: HotKeySpec?
     private var cachedOCRHotKey: HotKeySpec?
     private var cachedBeautifyConfig: BeautifyConfig?
     private var cachedAppLanguage: AppLanguage?
+    private var cachedClipFormat: ClipFormat?
+    private var cachedClipShowClicks: Bool?
+    private var cachedClipShowKeys: Bool?
 
     private enum Keys {
         static let saveFolderPath = "saveFolderPath"
@@ -26,11 +30,15 @@ final class Preferences {
         static let copyOnSave = "copyOnSave"
         static let showQuickPreview = "showQuickPreview"
         static let playSound = "playSound"
+        static let secretShieldEnabled = "secretShieldEnabled"
         static let areaHotKey = "areaHotKey"
         static let fullScreenHotKey = "fullScreenHotKey"
         static let ocrHotKey = "ocrHotKey"
         static let beautifyConfig = "beautifyConfig"
         static let appLanguage = "appLanguage"
+        static let clipFormat = "clipFormat"
+        static let clipShowClicks = "clipShowClicks"
+        static let clipShowKeys = "clipShowKeys"
     }
 
     private init() {
@@ -135,6 +143,21 @@ final class Preferences {
         }
     }
 
+    /// Background Secret Shield guard: scans captures via the isolated OCR helper and warns in Quick Preview
+    /// if emails, API keys, JWTs, IBANs, or secrets are exposed so users can redact & re-copy in one click.
+    var secretShieldEnabled: Bool {
+        get {
+            if let cached = cachedSecretShieldEnabled { return cached }
+            let resolved = defaults.object(forKey: Keys.secretShieldEnabled) == nil ? true : defaults.bool(forKey: Keys.secretShieldEnabled)
+            cachedSecretShieldEnabled = resolved
+            return resolved
+        }
+        set {
+            cachedSecretShieldEnabled = newValue
+            defaults.set(newValue, forKey: Keys.secretShieldEnabled)
+        }
+    }
+
     var areaHotKey: HotKeySpec {
         get {
             if let cached = cachedAreaHotKey { return cached }
@@ -212,6 +235,55 @@ final class Preferences {
             cachedAppLanguage = newValue
             defaults.set(newValue.rawValue, forKey: Keys.appLanguage)
             L10n.setLanguage(newValue)
+        }
+    }
+
+    var clipFormat: ClipFormat {
+        get {
+            if let cached = cachedClipFormat { return cached }
+            let resolved: ClipFormat
+            if let raw = defaults.string(forKey: Keys.clipFormat),
+               let parsed = ClipFormat(rawValue: raw) {
+                resolved = parsed
+            } else {
+                resolved = .mp4
+            }
+            cachedClipFormat = resolved
+            return resolved
+        }
+        set {
+            cachedClipFormat = newValue
+            defaults.set(newValue.rawValue, forKey: Keys.clipFormat)
+        }
+    }
+
+    var clipShowClicks: Bool {
+        get {
+            if let cached = cachedClipShowClicks { return cached }
+            let resolved = defaults.object(forKey: Keys.clipShowClicks) == nil
+                ? true
+                : defaults.bool(forKey: Keys.clipShowClicks)
+            cachedClipShowClicks = resolved
+            return resolved
+        }
+        set {
+            cachedClipShowClicks = newValue
+            defaults.set(newValue, forKey: Keys.clipShowClicks)
+        }
+    }
+
+    var clipShowKeys: Bool {
+        get {
+            if let cached = cachedClipShowKeys { return cached }
+            let resolved = defaults.object(forKey: Keys.clipShowKeys) == nil
+                ? true
+                : defaults.bool(forKey: Keys.clipShowKeys)
+            cachedClipShowKeys = resolved
+            return resolved
+        }
+        set {
+            cachedClipShowKeys = newValue
+            defaults.set(newValue, forKey: Keys.clipShowKeys)
         }
     }
 
