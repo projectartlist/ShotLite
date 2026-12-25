@@ -14,6 +14,7 @@
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat&logo=swift&logoColor=white)
 ![Idle RAM](https://img.shields.io/badge/Bo%C5%9Fta%20RAM-10.8%20MB-30D158?style=flat)
 ![Dependencies](https://img.shields.io/badge/Ba%C4%9F%C4%B1ml%C4%B1l%C4%B1k-0-2EA043?style=flat)
+![Homebrew](https://img.shields.io/badge/Homebrew-Cask-FBB040?style=flat&logo=homebrew&logoColor=white)
 ![License](https://img.shields.io/badge/Lisans-MIT-0A84FF?style=flat)
 
 <br />
@@ -184,7 +185,17 @@ ShotLite/
 
 ## İndirme ve Kurulum
 
-### Seçenek 1: Hazır Kurulum Paketi (Apple Silicon)
+### Seçenek 1: Homebrew Cask (Önerilen — Apple Silicon)
+
+Resmî [`projectartlist/homebrew-tap`](https://github.com/projectartlist/homebrew-tap) deposu üzerinden kurun (`ShotLite.app` paketini otomatik olarak `/Applications` klasörüne kurar ve macOS karantina bayrağını temizler):
+
+```bash
+brew tap projectartlist/tap
+brew trust projectartlist/tap   # Homebrew 7+ sürümlerinde ilk seferde bir kez gerekir
+brew install --cask projectartlist/tap/shotlite
+```
+
+### Seçenek 2: Hazır Kurulum Paketi (`.dmg` / `.zip`)
 
 1. [**GitHub Releases**](https://github.com/projectartlist/ShotLite/releases/latest) sayfasından güncel **`ShotLite-v1.6.0-macos-arm64.dmg`** (veya `.zip`) dosyasını indirin.
 2. **`ShotLite.app`** uygulamasını `/Applications` klasörüne sürükleyin.
@@ -194,7 +205,7 @@ ShotLite/
    open /Applications/ShotLite.app
    ```
 
-### Seçenek 2: Kaynak Koddan Derleme (~15 Saniye, Sıfır Bağımlılık)
+### Seçenek 3: Kaynak Koddan Derleme (~15 Saniye, Sıfır Bağımlılık)
 
 **Gereksinimler:** macOS 14.0+ (Apple Silicon veya Intel) ve Swift 6.0+ (Xcode 16+ veya Apple Command Line Tools).
 

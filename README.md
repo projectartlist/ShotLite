@@ -14,6 +14,7 @@
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?style=flat&logo=swift&logoColor=white)
 ![Idle RAM](https://img.shields.io/badge/Idle%20RAM-10.8%20MB-30D158?style=flat)
 ![Dependencies](https://img.shields.io/badge/Dependencies-0-2EA043?style=flat)
+![Homebrew](https://img.shields.io/badge/Homebrew-Cask-FBB040?style=flat&logo=homebrew&logoColor=white)
 ![License](https://img.shields.io/badge/License-MIT-0A84FF?style=flat)
 
 <br />
@@ -218,7 +219,17 @@ ShotLite/
 
 ## Download & Install
 
-### Option 1: Prebuilt Release (Apple Silicon)
+### Option 1: Homebrew Cask (Recommended — Apple Silicon)
+
+Install via the official [`projectartlist/homebrew-tap`](https://github.com/projectartlist/homebrew-tap) repository (automatically installs `ShotLite.app` to `/Applications` and clears the macOS quarantine attribute):
+
+```bash
+brew tap projectartlist/tap
+brew trust projectartlist/tap   # required once on Homebrew 7+
+brew install --cask projectartlist/tap/shotlite
+```
+
+### Option 2: Prebuilt Release (`.dmg` / `.zip`)
 
 1. Download the latest **`ShotLite-v1.6.0-macos-arm64.dmg`** (or `.zip`) from [**GitHub Releases**](https://github.com/projectartlist/ShotLite/releases/latest).
 2. Move **`ShotLite.app`** into `/Applications`.
@@ -228,7 +239,7 @@ ShotLite/
    open /Applications/ShotLite.app
    ```
 
-### Option 2: Build from Source (~15 Seconds, Zero Dependencies)
+### Option 3: Build from Source (~15 Seconds, Zero Dependencies)
 
 **Requirements:** macOS 14.0+ (Apple Silicon or Intel) and Swift 6.0+ (Xcode 16+ or Apple Command Line Tools).
 
