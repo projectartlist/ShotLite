@@ -6,7 +6,7 @@
 
 *Pure Swift 6 · AppKit · ScreenCaptureKit · Zero external dependencies · 0 KB idle `IOSurface` · ~3.1 MB `.app` bundle.*
 
-**English** · [Türkçe](README.tr.md) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/projectartlist/ShotLite/releases/latest)
+**English** · [Türkçe](README.tr.md) · [Website](https://projectartlist.github.io/ShotLite/) · [Changelog](CHANGELOG.md) · [Releases](https://github.com/projectartlist/ShotLite/releases/latest)
 
 [![CI](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml/badge.svg)](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/projectartlist/ShotLite?color=0A84FF)](https://github.com/projectartlist/ShotLite/releases/latest)

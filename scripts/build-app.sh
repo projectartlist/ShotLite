@@ -8,23 +8,58 @@ BUNDLE_ID="${SHOTLITE_BUNDLE_ID:-com.mert.ShotLite}"
 BUILD_APP="$ROOT_DIR/build/$APP_NAME.app"
 INSTALL_APP="/Applications/$APP_NAME.app"
 
-echo "▶ Building $APP_NAME + $OCR_NAME (release, native arm64, CMO + dead_strip)..."
-cd "$ROOT_DIR"
-swift build -c release -Xswiftc -cross-module-optimization -Xlinker -dead_strip
+UNIVERSAL=0
+INSTALL=0
+for arg in "$@"; do
+  case "$arg" in
+    --universal)
+      UNIVERSAL=1
+      ;;
+    --install)
+      INSTALL=1
+      ;;
+    *)
+      echo "ERROR: Unknown option '$arg'. Supported flags: --universal, --install" >&2
+      exit 1
+      ;;
+  esac
+done
 
-BIN_PATH="$ROOT_DIR/.build/release/$APP_NAME"
-OCR_BIN_PATH="$ROOT_DIR/.build/release/$OCR_NAME"
-if [[ ! -x "$BIN_PATH" || ! -x "$OCR_BIN_PATH" ]]; then
-  echo "ERROR: Release binaries not found in $ROOT_DIR/.build/release" >&2
-  exit 1
+cd "$ROOT_DIR"
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  echo "▶ Building $APP_NAME + $OCR_NAME (release, Universal arm64 + x86_64, CMO + dead_strip)..."
+  swift build -c release --arch arm64 -Xswiftc -cross-module-optimization -Xlinker -dead_strip
+  swift build -c release --arch x86_64 -Xswiftc -cross-module-optimization -Xlinker -dead_strip
+
+  ARM_DIR="$ROOT_DIR/.build/arm64-apple-macosx/release"
+  X64_DIR="$ROOT_DIR/.build/x86_64-apple-macosx/release"
+  if [[ ! -x "$ARM_DIR/$APP_NAME" || ! -x "$X64_DIR/$APP_NAME" || ! -x "$ARM_DIR/$OCR_NAME" || ! -x "$X64_DIR/$OCR_NAME" ]]; then
+    echo "ERROR: Universal release binaries not found in $ARM_DIR / $X64_DIR" >&2
+    exit 1
+  fi
+else
+  echo "▶ Building $APP_NAME + $OCR_NAME (release, native $(uname -m), CMO + dead_strip)..."
+  swift build -c release -Xswiftc -cross-module-optimization -Xlinker -dead_strip
+  BIN_DIR="$ROOT_DIR/.build/release"
+  BIN_PATH="$BIN_DIR/$APP_NAME"
+  OCR_BIN_PATH="$BIN_DIR/$OCR_NAME"
+  if [[ ! -x "$BIN_PATH" || ! -x "$OCR_BIN_PATH" ]]; then
+    echo "ERROR: Release binaries not found in $BIN_DIR" >&2
+    exit 1
+  fi
 fi
 
 echo "▶ Assembling $APP_NAME.app bundle..."
 rm -rf "$BUILD_APP"
 mkdir -p "$BUILD_APP/Contents/MacOS" "$BUILD_APP/Contents/Resources"
 
-cp "$BIN_PATH" "$BUILD_APP/Contents/MacOS/$APP_NAME"
-cp "$OCR_BIN_PATH" "$BUILD_APP/Contents/MacOS/$OCR_NAME"
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  lipo -create "$ARM_DIR/$APP_NAME" "$X64_DIR/$APP_NAME" -output "$BUILD_APP/Contents/MacOS/$APP_NAME"
+  lipo -create "$ARM_DIR/$OCR_NAME" "$X64_DIR/$OCR_NAME" -output "$BUILD_APP/Contents/MacOS/$OCR_NAME"
+else
+  cp "$BIN_PATH" "$BUILD_APP/Contents/MacOS/$APP_NAME"
+  cp "$OCR_BIN_PATH" "$BUILD_APP/Contents/MacOS/$OCR_NAME"
+fi
 strip -x "$BUILD_APP/Contents/MacOS/$APP_NAME" 2>/dev/null || true
 strip -x "$BUILD_APP/Contents/MacOS/$OCR_NAME" 2>/dev/null || true
 
@@ -92,7 +127,13 @@ echo "▶ Code signing ($BUNDLE_ID, identity: $SIGN_IDENTITY)..."
 codesign --force --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID.ocr" "$BUILD_APP/Contents/MacOS/$OCR_NAME"
 codesign --force --deep --sign "$SIGN_IDENTITY" --identifier "$BUNDLE_ID" "$BUILD_APP"
 
-if [[ "${1:-}" == "--install" ]]; then
+if [[ "$UNIVERSAL" -eq 1 ]]; then
+  echo "▶ Verifying Universal Mach-O architectures..."
+  lipo -info "$BUILD_APP/Contents/MacOS/$APP_NAME"
+  lipo -info "$BUILD_APP/Contents/MacOS/$OCR_NAME"
+fi
+
+if [[ "$INSTALL" -eq 1 ]]; then
   echo "▶ Installing to $INSTALL_APP..."
   pkill -x "$APP_NAME" 2>/dev/null || true
   rm -rf "$INSTALL_APP"

@@ -1,0 +1,84 @@
+name: Release (Universal macOS)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build/update (e.g. v1.6.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build & Publish Universal macOS Release
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Show Swift toolchain
+        run: swift --version
+
+      - name: Run unit tests
+        run: bash scripts/test.sh
+
+      - name: Build Universal .app bundle (arm64 + x86_64)
+        env:
+          SHOTLITE_SIGN_IDENTITY: "-"
+        run: bash scripts/build-app.sh --universal
+
+      - name: Verify Universal Mach-O architectures
+        run: |
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLite
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLiteOCR
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLite | grep -q "arm64"
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLite | grep -q "x86_64"
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLiteOCR | grep -q "arm64"
+          lipo -info build/ShotLite.app/Contents/MacOS/ShotLiteOCR | grep -q "x86_64"
+
+      - name: Package Universal ZIP, DMG & SHA256SUMS
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist dmg-stage
+          cp -R build/ShotLite.app dmg-stage/ShotLite.app
+          ln -s /Applications dmg-stage/Applications
+          ditto -c -k --sequesterRsrc --keepParent build/ShotLite.app "dist/ShotLite-${TAG}-universal.zip"
+          hdiutil create -volname "ShotLite ${TAG}" -srcfolder dmg-stage -ov -format UDZO "dist/ShotLite-${TAG}-universal.dmg"
+          (cd dist && shasum -a 256 "ShotLite-${TAG}-universal.dmg" "ShotLite-${TAG}-universal.zip" > SHA256SUMS-universal.txt)
+          ls -lh dist/
+          cat dist/SHA256SUMS-universal.txt
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/ShotLite-${TAG}-universal.dmg" \
+              "dist/ShotLite-${TAG}-universal.zip" \
+              "dist/SHA256SUMS-universal.txt" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist/ShotLite-${TAG}-universal.dmg" \
+              "dist/ShotLite-${TAG}-universal.zip" \
+              "dist/SHA256SUMS-universal.txt" \
+              --title "ShotLite ${TAG}" \
+              --generate-notes
+          fi

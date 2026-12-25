@@ -6,7 +6,7 @@
 
 *Saf Swift 6 · AppKit · ScreenCaptureKit · Sıfır dış bağımlılık · 0 KB boşta `IOSurface` · ~3.1 MB `.app` paketi.*
 
-[English](README.md) · **Türkçe** · [Sürüm Notları](CHANGELOG.md) · [İndir (Releases)](https://github.com/projectartlist/ShotLite/releases/latest)
+[English](README.md) · **Türkçe** · [Web Sitesi](https://projectartlist.github.io/ShotLite/) · [Sürüm Notları](CHANGELOG.md) · [İndir (Releases)](https://github.com/projectartlist/ShotLite/releases/latest)
 
 [![CI](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml/badge.svg)](https://github.com/projectartlist/ShotLite/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/projectartlist/ShotLite?color=0A84FF)](https://github.com/projectartlist/ShotLite/releases/latest)
