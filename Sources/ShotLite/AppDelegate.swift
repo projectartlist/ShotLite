@@ -47,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMinimalMainMenu()
         setupStatusItem()
         registerHotKeys()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            ScreenCapturer.prewarm()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             MemoryStats.reclaimUnusedMemory()
         }
@@ -732,7 +735,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             window.isOpaque = true
             window.backgroundColor = .black
             window.hasShadow = false
-            window.colorSpace = .sRGB
+            window.colorSpace = screen.colorSpace ?? .displayP3
             window.depthLimit = .twentyfourBitRGB
             window.ignoresMouseEvents = false
             window.acceptsMouseMovedEvents = true
@@ -1485,6 +1488,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if restorePreviousApp {
             previousFrontmostApp = nil
         }
+        AnnotationRenderer.clearTransientCaches()
         MemoryStats.reclaimUnusedMemory()
     }
 

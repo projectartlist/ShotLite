@@ -37,7 +37,7 @@ public struct SampledColor: Sendable, Equatable {
 /// for standard 32-bit 8bpc RGBA/BGRA `CGImage`s, with automatic 1×1 `CGContext` fallback
 /// for HDR / 16-bit / non-RGB formats.
 public final class FastPixelSampler: @unchecked Sendable {
-    private enum ChannelLayout {
+    internal enum ChannelLayout: Equatable {
         case rgba(premultiplied: Bool) // [R, G, B, A]
         case bgra(premultiplied: Bool) // [B, G, R, A]
         case argb(premultiplied: Bool) // [A, R, G, B]
@@ -78,6 +78,14 @@ public final class FastPixelSampler: @unchecked Sendable {
 
     public var usesZeroCopyFastPath: Bool {
         basePtr != nil && layout != nil
+    }
+
+    @inline(__always)
+    internal func withDirectPixels<R>(
+        _ body: (UnsafePointer<UInt8>, Int, Int, ChannelLayout) -> R
+    ) -> R? {
+        guard let ptr = basePtr, let layout else { return nil }
+        return body(ptr, byteLength, bytesPerRow, layout)
     }
 
     @inline(__always)
@@ -153,6 +161,32 @@ public final class FastPixelSampler: @unchecked Sendable {
 
                 switch layout {
                 case .bgra(let premul):
+                    if xStart >= 0 && endX <= maxSafeX, let dstBase = dst.baseAddress {
+                        var p = rowPtr.advanced(by: xStart * 4)
+                        let step = strideX * 4
+                        let out = dstBase.advanced(by: dstOffset)
+                        if !premul {
+                            for i in 0..<count {
+                                out[i] = UInt8((Int(p[2]) &* 77 &+ Int(p[1]) &* 150 &+ Int(p[0]) &* 29) >> 8)
+                                p = p.advanced(by: step)
+                            }
+                        } else {
+                            for i in 0..<count {
+                                var b = Int(p[0])
+                                var g = Int(p[1])
+                                var r = Int(p[2])
+                                let a = Int(p[3])
+                                if a < 255 && a > 0 {
+                                    r = min(255, r * 255 / a)
+                                    g = min(255, g * 255 / a)
+                                    b = min(255, b * 255 / a)
+                                }
+                                out[i] = UInt8((r &* 77 &+ g &* 150 &+ b &* 29) >> 8)
+                                p = p.advanced(by: step)
+                            }
+                        }
+                        return
+                    }
                     var rawX = xStart
                     for i in 0..<count {
                         let cx = max(0, min(maxSafeX, rawX))
@@ -174,6 +208,32 @@ public final class FastPixelSampler: @unchecked Sendable {
                     return
 
                 case .rgba(let premul):
+                    if xStart >= 0 && endX <= maxSafeX, let dstBase = dst.baseAddress {
+                        var p = rowPtr.advanced(by: xStart * 4)
+                        let step = strideX * 4
+                        let out = dstBase.advanced(by: dstOffset)
+                        if !premul {
+                            for i in 0..<count {
+                                out[i] = UInt8((Int(p[0]) &* 77 &+ Int(p[1]) &* 150 &+ Int(p[2]) &* 29) >> 8)
+                                p = p.advanced(by: step)
+                            }
+                        } else {
+                            for i in 0..<count {
+                                var r = Int(p[0])
+                                var g = Int(p[1])
+                                var b = Int(p[2])
+                                let a = Int(p[3])
+                                if a < 255 && a > 0 {
+                                    r = min(255, r * 255 / a)
+                                    g = min(255, g * 255 / a)
+                                    b = min(255, b * 255 / a)
+                                }
+                                out[i] = UInt8((r &* 77 &+ g &* 150 &+ b &* 29) >> 8)
+                                p = p.advanced(by: step)
+                            }
+                        }
+                        return
+                    }
                     var rawX = xStart
                     for i in 0..<count {
                         let cx = max(0, min(maxSafeX, rawX))

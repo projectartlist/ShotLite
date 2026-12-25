@@ -40,6 +40,8 @@ enum StudioTheme {
 enum Motion {
     static let snappyOut = CAMediaTimingFunction(controlPoints: 0.20, 1.0, 0.32, 1.0)
     static let smoothOut = CAMediaTimingFunction(controlPoints: 0.25, 1.0, 0.40, 1.0)
+    /// Explicit 120Hz ProMotion frame-rate pacing for silky high-refresh Apple Silicon displays.
+    static let proMotionRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
 
     /// Computes a center-pivoted 3D scale + optional X/Y translation without changing `layer.anchorPoint`.
     /// Safe to use on Auto Layout managed AppKit views with zero frame jumping.
@@ -77,6 +79,7 @@ enum Motion {
         fade.toValue = Float(1.0)
         fade.duration = 0.13
         fade.timingFunction = smoothOut
+        fade.preferredFrameRateRange = proMotionRange
 
         let spring = CASpringAnimation(keyPath: "transform")
         spring.fromValue = NSValue(
@@ -93,6 +96,7 @@ enum Motion {
         spring.damping = damping
         spring.initialVelocity = 0.5
         spring.duration = min(0.24, spring.settlingDuration)
+        spring.preferredFrameRateRange = proMotionRange
 
         layer.add(fade, forKey: "shotlite.popInOpacity")
         layer.add(spring, forKey: "shotlite.popInTransform")
@@ -115,6 +119,7 @@ enum Motion {
         spring.stiffness = 460
         spring.damping = 28
         spring.duration = min(0.20, spring.settlingDuration)
+        spring.preferredFrameRateRange = proMotionRange
         layer.add(spring, forKey: "shotlite.springBounce")
     }
 
@@ -833,6 +838,7 @@ final class CaptureFlashEffect {
         shutterFade.timingFunction = Motion.smoothOut
         shutterFade.fillMode = .forwards
         shutterFade.isRemovedOnCompletion = false
+        shutterFade.preferredFrameRateRange = Motion.proMotionRange
         shutter.add(shutterFade, forKey: "shutterFade")
 
         let ringFade = CABasicAnimation(keyPath: "opacity")
@@ -842,6 +848,7 @@ final class CaptureFlashEffect {
         ringFade.timingFunction = Motion.smoothOut
         ringFade.fillMode = .forwards
         ringFade.isRemovedOnCompletion = false
+        ringFade.preferredFrameRateRange = Motion.proMotionRange
         ring.add(ringFade, forKey: "ringFade")
 
         if !isFullScreen {
@@ -854,6 +861,7 @@ final class CaptureFlashEffect {
             expand.timingFunction = Motion.snappyOut
             expand.fillMode = .forwards
             expand.isRemovedOnCompletion = false
+            expand.preferredFrameRateRange = Motion.proMotionRange
             ring.add(expand, forKey: "ringExpand")
         }
 
@@ -868,7 +876,8 @@ final class CaptureFlashEffect {
         }
     }
 
-    /// Smoothly flies a tiny downscaled thumbnail into the bottom-right QuickPreviewHUD landing zone.
+    /// Smoothly flies a crisp Retina Lanczos-5 thumbnail with a GPU-cached 3D shadow and subtle perspective pitch
+    /// at 120Hz ProMotion into the bottom-right QuickPreviewHUD landing zone.
     static func flyThumbnail(
         image: CGImage,
         from sourceScreenRect: CGRect,
@@ -878,7 +887,7 @@ final class CaptureFlashEffect {
     ) {
         guard sourceScreenRect.width >= 16, sourceScreenRect.height >= 16,
               targetScreenRect.width >= 20, targetScreenRect.height >= 20,
-              let tiny = (max(image.width, image.height) <= 500 ? image : ImageEncoder.makeThumbnail(from: image, maxPixelWidth: 360, maxPixelHeight: 360, interpolation: .medium)) else {
+              let tiny = (max(image.width, image.height) <= 560 ? image : ImageEncoder.makeThumbnail(from: image, maxPixelWidth: 520, maxPixelHeight: 520, interpolation: .high)) else {
             completion()
             return
         }
@@ -899,17 +908,19 @@ final class CaptureFlashEffect {
             return
         }
 
+        let scale = max(1.0, min(2.0, screen.backingScaleFactor))
         let panel = NSPanel(
             contentRect: flightBounds,
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
+        panel.isOneShot = true
         panel.level = .screenSaver
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
-        panel.colorSpace = .sRGB
+        panel.colorSpace = screen.colorSpace ?? .displayP3
         panel.depthLimit = .twentyfourBitRGB
         panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
@@ -918,7 +929,7 @@ final class CaptureFlashEffect {
         let canvas = NSView(frame: NSRect(origin: .zero, size: flightBounds.size))
         canvas.wantsLayer = true
         canvas.layer?.masksToBounds = false
-        canvas.layer?.contentsScale = 1.0
+        canvas.layer?.contentsScale = scale
 
         let localStart = CGRect(
             x: clampedSrc.minX - flightBounds.minX,
@@ -937,31 +948,44 @@ final class CaptureFlashEffect {
         let aspect = localStart.width / max(1, localStart.height)
         let startW = maxFlightW
         let startH = max(48, min(localStart.height, startW / max(0.3, aspect)))
+        let cardBounds = CGRect(x: 0, y: 0, width: startW, height: startH)
 
+        // Separate outer shadow rig (`masksToBounds = false` + explicit `shadowPath` for GPU-cached 120Hz shadow)
+        // from inner clipped Retina image layer (`masksToBounds = true`).
         let flyLayer = CALayer()
-        flyLayer.contentsScale = 1.0
-        flyLayer.bounds = CGRect(x: 0, y: 0, width: startW, height: startH)
+        flyLayer.contentsScale = scale
+        flyLayer.bounds = cardBounds
         flyLayer.position = CGPoint(x: localStart.midX, y: localStart.midY)
-        flyLayer.contents = tiny
-        flyLayer.contentsGravity = .resizeAspectFill
-        flyLayer.masksToBounds = true
-        flyLayer.cornerRadius = 8
-        flyLayer.borderWidth = 1.0
-        flyLayer.borderColor = NSColor.white.withAlphaComponent(0.45).cgColor
+        flyLayer.masksToBounds = false
         flyLayer.shadowColor = NSColor.black.cgColor
-        flyLayer.shadowOpacity = 0.40
-        flyLayer.shadowRadius = 14
-        flyLayer.shadowOffset = CGSize(width: 0, height: -5)
+        flyLayer.shadowOpacity = 0.46
+        flyLayer.shadowRadius = 16
+        flyLayer.shadowOffset = CGSize(width: 0, height: -7)
+        flyLayer.shadowPath = CGPath(roundedRect: cardBounds, cornerWidth: 9, cornerHeight: 9, transform: nil)
+
+        let imageLayer = CALayer()
+        imageLayer.contentsScale = scale
+        imageLayer.frame = cardBounds
+        imageLayer.contents = tiny
+        imageLayer.contentsGravity = .resizeAspectFill
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.magnificationFilter = .linear
+        imageLayer.masksToBounds = true
+        imageLayer.cornerRadius = 9
+        imageLayer.cornerCurve = .continuous
+        imageLayer.borderWidth = 1.0
+        imageLayer.borderColor = NSColor.white.withAlphaComponent(0.50).cgColor
+        flyLayer.addSublayer(imageLayer)
         canvas.layer?.addSublayer(flyLayer)
 
         panel.contentView = canvas
         activePanels.append(panel)
         panel.orderFrontRegardless()
 
-        let duration: CFTimeInterval = 0.24
+        let duration: CFTimeInterval = 0.25
         let startCenter = CGPoint(x: localStart.midX, y: localStart.midY)
         let endCenter = CGPoint(x: localEnd.midX, y: localEnd.midY)
-        let arcPeakY = min(flightBounds.height - 20, max(startCenter.y, endCenter.y) + 42)
+        let arcPeakY = min(flightBounds.height - 20, max(startCenter.y, endCenter.y) + 40)
         let control = CGPoint(x: (startCenter.x + endCenter.x) * 0.5, y: arcPeakY)
 
         let path = CGMutablePath()
@@ -971,27 +995,41 @@ final class CaptureFlashEffect {
         let posAnim = CAKeyframeAnimation(keyPath: "position")
         posAnim.path = path
         posAnim.duration = duration
-        posAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.20, 0.90, 0.28, 1.0)
+        posAnim.timingFunction = CAMediaTimingFunction(controlPoints: 0.18, 0.92, 0.26, 1.0)
         posAnim.fillMode = .forwards
         posAnim.isRemovedOnCompletion = false
+        posAnim.preferredFrameRateRange = Motion.proMotionRange
 
         let scaleX = max(0.22, localEnd.width / max(1, startW))
         let scaleY = max(0.22, localEnd.height / max(1, startH))
         let targetScale = min(scaleX, scaleY)
-        let scaleAnim = CABasicAnimation(keyPath: "transform")
-        scaleAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
-        scaleAnim.toValue = NSValue(caTransform3D: CATransform3DMakeScale(targetScale, targetScale, 1.0))
+        let midScale = 1.0 + (targetScale - 1.0) * 0.52
+
+        var midTransform = CATransform3DIdentity
+        midTransform.m34 = -1.0 / 900.0
+        midTransform = CATransform3DRotate(midTransform, 0.055, 1.0, -0.35, 0.0)
+        midTransform = CATransform3DScale(midTransform, midScale, midScale, 1.0)
+
+        let scaleAnim = CAKeyframeAnimation(keyPath: "transform")
+        scaleAnim.values = [
+            NSValue(caTransform3D: CATransform3DIdentity),
+            NSValue(caTransform3D: midTransform),
+            NSValue(caTransform3D: CATransform3DMakeScale(targetScale, targetScale, 1.0)),
+        ]
+        scaleAnim.keyTimes = [0.0, 0.46, 1.0]
+        scaleAnim.timingFunctions = [Motion.smoothOut, Motion.snappyOut]
         scaleAnim.duration = duration
-        scaleAnim.timingFunction = Motion.snappyOut
         scaleAnim.fillMode = .forwards
         scaleAnim.isRemovedOnCompletion = false
+        scaleAnim.preferredFrameRateRange = Motion.proMotionRange
 
         let fadeAnim = CAKeyframeAnimation(keyPath: "opacity")
-        fadeAnim.values = [0.98, 0.95, 0.0]
-        fadeAnim.keyTimes = [0.0, 0.78, 1.0]
+        fadeAnim.values = [1.0, 0.97, 0.0]
+        fadeAnim.keyTimes = [0.0, 0.80, 1.0]
         fadeAnim.duration = duration
         fadeAnim.fillMode = .forwards
         fadeAnim.isRemovedOnCompletion = false
+        fadeAnim.preferredFrameRateRange = Motion.proMotionRange
 
         flyLayer.add(posAnim, forKey: "flyArc")
         flyLayer.add(scaleAnim, forKey: "flyScale")

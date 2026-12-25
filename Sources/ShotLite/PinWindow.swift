@@ -153,7 +153,7 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.colorSpace = .sRGB
+        panel.colorSpace = originScreen?.colorSpace ?? NSScreen.main?.colorSpace ?? .displayP3
         panel.depthLimit = .twentyfourBitRGB
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.isReleasedWhenClosed = false
@@ -177,7 +177,8 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
             self?.setGhostOpacity(alpha)
         }
         view.onClose = { [weak self] in self?.closeAndRelease() }
-        view.onZoom = { [weak self] delta in self?.adjustZoom(delta: delta) }
+        view.onZoom = { [weak self] delta, isPrecise in self?.adjustZoom(delta: delta, isPrecise: isPrecise) }
+        view.onMagnify = { [weak self] magnification in self?.adjustMagnification(magnification) }
         view.onResetZoom = { [weak self] in self?.setZoom(1.0) }
 
         panel.contentView = view
@@ -431,9 +432,20 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func adjustZoom(delta: CGFloat) {
-        let factor: CGFloat = delta > 0 ? 1.08 : (1.0 / 1.08)
-        setZoom(max(0.25, min(3.0, zoomScale * factor)))
+    private func adjustZoom(delta: CGFloat, isPrecise: Bool) {
+        let factor: CGFloat
+        if isPrecise {
+            let clamped = max(-36.0, min(36.0, delta))
+            factor = exp(clamped * 0.0085)
+        } else {
+            factor = delta > 0 ? 1.09 : (1.0 / 1.09)
+        }
+        setZoom(max(0.25, min(4.0, zoomScale * factor)))
+    }
+
+    private func adjustMagnification(_ magnification: CGFloat) {
+        let factor = max(0.75, min(1.35, 1.0 + magnification))
+        setZoom(max(0.25, min(4.0, zoomScale * factor)))
     }
 
     private func setZoom(_ newZoom: CGFloat) {
@@ -447,6 +459,7 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
             y: floor(oldFrame.midY - newH / 2)
         )
         panel.setFrame(NSRect(origin: newOrigin, size: NSSize(width: newW, height: newH)), display: true)
+        contentView?.updateZoomRendering(zoomScale: zoomScale)
         contentView?.showZoomPercent(Int((zoomScale * 100).rounded()))
     }
 
@@ -622,7 +635,8 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
     var onToggleGhost: (() -> Void)?
     var onGhostOpacityChanged: ((CGFloat) -> Void)?
     var onClose: (() -> Void)?
-    var onZoom: ((CGFloat) -> Void)?
+    var onZoom: ((CGFloat, Bool) -> Void)?
+    var onMagnify: ((CGFloat) -> Void)?
     var onResetZoom: (() -> Void)?
 
     init(frame: NSRect, image: CGImage, canReshoot: Bool = false, initialGhostOpacity: CGFloat = 0.45) {
@@ -1112,9 +1126,28 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         dragStartWindowOrigin = nil
     }
 
+    /// Switches automatically to razor-sharp pixel-grid rendering (`nearest`) at >= 175% zoom for UI inspection.
+    func updateZoomRendering(zoomScale: CGFloat) {
+        let filter: CALayerContentsFilter = zoomScale >= 1.75 ? .nearest : .linear
+        if beforeLayer.magnificationFilter != filter {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            beforeLayer.magnificationFilter = filter
+            afterLayer.magnificationFilter = filter
+            CATransaction.commit()
+        }
+    }
+
     override func scrollWheel(with event: NSEvent) {
-        if abs(event.scrollingDeltaY) > 0.1 {
-            onZoom?(event.scrollingDeltaY)
+        let threshold: CGFloat = event.hasPreciseScrollingDeltas ? 0.25 : 0.05
+        if abs(event.scrollingDeltaY) > threshold {
+            onZoom?(event.scrollingDeltaY, event.hasPreciseScrollingDeltas)
+        }
+    }
+
+    override func magnify(with event: NSEvent) {
+        if abs(event.magnification) > 0.002 {
+            onMagnify?(event.magnification)
         }
     }
 
@@ -1238,6 +1271,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         onGhostOpacityChanged = nil
         onClose = nil
         onZoom = nil
+        onMagnify = nil
         onResetZoom = nil
         if let existing = trackingAreaRef {
             removeTrackingArea(existing)

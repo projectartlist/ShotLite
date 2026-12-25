@@ -2,6 +2,10 @@ import Darwin
 import Foundation
 
 public enum MemoryStats {
+    private static let reclaimQueue = DispatchQueue(label: "com.shotlite.memory.reclaim", qos: .utility)
+    private static let reclaimLock = NSLock()
+    private nonisolated(unsafe) static var pendingWaves: [DispatchWorkItem] = []
+
     /// Returns the process's real physical memory footprint (`phys_footprint`, matching Activity Monitor) in bytes.
     public static func physicalFootprintBytes() -> UInt64 {
         var info = task_vm_info_data_t()
@@ -24,8 +28,30 @@ public enum MemoryStats {
         return String(format: "%.1f MB", mb)
     }
 
-    /// Asks libmalloc to immediately return free/fragmented dirty pages across all zones back to macOS (`MADV_FREE`).
+    /// Immediately asks libmalloc to return free/fragmented dirty pages across all zones back to macOS (`MADV_FREE`)
+    /// and invokes three coalesced background relief waves (`+60ms`, `+420ms`, `+1.6s`) so deferred AppKit
+    /// `CATransaction`, `CoreSVG`, and WindowServer Mach-port teardowns release their pages too.
     public static func reclaimUnusedMemory() {
         _ = malloc_zone_pressure_relief(nil, 0)
+        scheduleDeepReclaim()
+    }
+
+    /// Schedules coalesced multi-stage `malloc_zone_pressure_relief` passes after runloop & CoreAnimation drains.
+    public static func scheduleDeepReclaim() {
+        reclaimLock.lock()
+        for item in pendingWaves {
+            item.cancel()
+        }
+        pendingWaves.removeAll(keepingCapacity: true)
+
+        let delays: [Double] = [0.06, 0.42, 1.60]
+        for delay in delays {
+            let work = DispatchWorkItem {
+                _ = malloc_zone_pressure_relief(nil, 0)
+            }
+            pendingWaves.append(work)
+            reclaimQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+        reclaimLock.unlock()
     }
 }

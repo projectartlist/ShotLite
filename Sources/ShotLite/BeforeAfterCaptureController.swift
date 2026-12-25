@@ -479,6 +479,7 @@ final class BeforeAfterCaptureController {
             backing: .buffered,
             defer: false
         )
+        panel.isOneShot = true
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -491,9 +492,11 @@ final class BeforeAfterCaptureController {
 
         let host = NSView(frame: NSRect(origin: .zero, size: panelRect.size))
         host.wantsLayer = true
+        host.layer?.contentsScale = 1.0
         let innerRect = CGRect(x: frameOutset, y: frameOutset, width: rect.width, height: rect.height)
 
         let darkHalo = CAShapeLayer()
+        darkHalo.contentsScale = 1.0
         darkHalo.fillColor = nil
         darkHalo.strokeColor = NSColor.black.withAlphaComponent(0.65).cgColor
         darkHalo.lineWidth = 3.0
@@ -501,11 +504,18 @@ final class BeforeAfterCaptureController {
         host.layer?.addSublayer(darkHalo)
 
         let dashedLine = CAShapeLayer()
+        dashedLine.contentsScale = 1.0
         dashedLine.fillColor = nil
         dashedLine.strokeColor = StudioTheme.accent.withAlphaComponent(0.92).cgColor
         dashedLine.lineWidth = 1.5
         dashedLine.lineDashPattern = [6, 4]
         dashedLine.path = CGPath(roundedRect: innerRect, cornerWidth: 2, cornerHeight: 2, transform: nil)
+        let march = CABasicAnimation(keyPath: "lineDashPhase")
+        march.fromValue = 0.0
+        march.toValue = -20.0
+        march.duration = 0.85
+        march.repeatCount = .infinity
+        dashedLine.add(march, forKey: "shotlite.marchingAnts")
         host.layer?.addSublayer(dashedLine)
 
         panel.contentView = host

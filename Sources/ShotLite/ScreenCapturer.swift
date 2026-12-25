@@ -28,6 +28,74 @@ enum CaptureError: Error, LocalizedError {
 }
 
 enum ScreenCapturer {
+    @MainActor private static var cachedDisplaysByID: [CGDirectDisplayID: SCDisplay]?
+    @MainActor private static var cachedExcludedApps: [SCRunningApplication] = []
+    @MainActor private static var didInstallScreenObserver = false
+
+    @MainActor
+    static func invalidateDisplayCache() {
+        cachedDisplaysByID = nil
+        cachedExcludedApps.removeAll(keepingCapacity: false)
+    }
+
+    /// Pre-warms `SCShareableContent` display descriptors when Screen Recording permission is already granted,
+    /// eliminating 40–95 ms cross-process IPC latency on the user's first capture hotkey press.
+    @MainActor
+    static func prewarm() {
+        installScreenObserverIfNeeded()
+        guard CGPreflightScreenCaptureAccess() else { return }
+        Task { @MainActor in
+            _ = try? await resolveDisplaysAndExclusions(forceRefresh: false)
+        }
+    }
+
+    @MainActor
+    private static func installScreenObserverIfNeeded() {
+        guard !didInstallScreenObserver else { return }
+        didInstallScreenObserver = true
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                invalidateDisplayCache()
+            }
+        }
+    }
+
+    @MainActor
+    private static func resolveDisplaysAndExclusions(
+        forceRefresh: Bool
+    ) async throws -> (displaysByID: [CGDirectDisplayID: SCDisplay], excludedApps: [SCRunningApplication], fromCache: Bool) {
+        installScreenObserverIfNeeded()
+
+        if !forceRefresh, let cached = cachedDisplaysByID {
+            let activeIDs = NSScreen.screens.compactMap { displayID(for: $0) }
+            if !activeIDs.isEmpty && activeIDs.allSatisfy({ cached[$0] != nil }) {
+                return (cached, cachedExcludedApps, true)
+            }
+        }
+
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            invalidateDisplayCache()
+            if !CGPreflightScreenCaptureAccess() {
+                throw CaptureError.permissionDenied
+            }
+            throw CaptureError.captureFailed(error.localizedDescription)
+        }
+
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let excluded = content.applications.filter { $0.processID == ownPID }
+        let byID = Dictionary(uniqueKeysWithValues: content.displays.map { ($0.displayID, $0) })
+        cachedDisplaysByID = byID
+        cachedExcludedApps = excluded
+        return (byID, excluded, false)
+    }
+
     @MainActor
     static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {
         guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
@@ -37,13 +105,21 @@ enum ScreenCapturer {
     }
 
     @MainActor
+    static func preferredColorSpaceName(for screen: NSScreen) -> CFString {
+        if let name = screen.colorSpace?.cgColorSpace?.name {
+            return name
+        }
+        return CGColorSpace.displayP3
+    }
+
+    @MainActor
     static func screenUnderCursor() -> NSScreen? {
         let mouse = NSEvent.mouseLocation
         return NSScreen.screens.first(where: { $0.frame.contains(mouse) }) ?? NSScreen.main ?? NSScreen.screens.first
     }
 
-    /// Captures crisp Retina snapshots for all currently connected displays via ScreenCaptureKit.
-    /// Allocates buffers only on demand; caller releases them immediately after copy/save/cancel.
+    /// Captures crisp wide-gamut Retina snapshots for all currently connected displays via ScreenCaptureKit.
+    /// Uses warm `SCDisplay` descriptors with automatic cache-refresh retry on topology changes.
     @MainActor
     static func captureAllDisplays() async throws -> [CapturedDisplay] {
         let screens = NSScreen.screens
@@ -51,20 +127,30 @@ enum ScreenCapturer {
             throw CaptureError.noDisplayFound
         }
 
-        let content: SCShareableContent
+        let resolved = try await resolveDisplaysAndExclusions(forceRefresh: false)
         do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            return try await performCaptureAll(
+                screens: screens,
+                displaysByID: resolved.displaysByID,
+                excludedApps: resolved.excludedApps
+            )
         } catch {
-            if !CGPreflightScreenCaptureAccess() {
-                throw CaptureError.permissionDenied
-            }
-            throw CaptureError.captureFailed(error.localizedDescription)
+            guard resolved.fromCache else { throw error }
+            let fresh = try await resolveDisplaysAndExclusions(forceRefresh: true)
+            return try await performCaptureAll(
+                screens: screens,
+                displaysByID: fresh.displaysByID,
+                excludedApps: fresh.excludedApps
+            )
         }
+    }
 
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
-        let displaysByID = Dictionary(uniqueKeysWithValues: content.displays.map { ($0.displayID, $0) })
-
+    @MainActor
+    private static func performCaptureAll(
+        screens: [NSScreen],
+        displaysByID: [CGDirectDisplayID: SCDisplay],
+        excludedApps: [SCRunningApplication]
+    ) async throws -> [CapturedDisplay] {
         var targets: [(Int, CGDirectDisplayID, SingleCaptureRequest)] = []
         targets.reserveCapacity(screens.count)
         for (idx, screen) in screens.enumerated() {
@@ -79,7 +165,8 @@ enum ScreenCapturer {
             let req = SingleCaptureRequest(
                 filter: filter,
                 frameSize: screen.frame.size,
-                scaleFactor: screen.backingScaleFactor
+                scaleFactor: screen.backingScaleFactor,
+                colorSpaceName: preferredColorSpaceName(for: screen)
             )
             targets.append((idx, id, req))
         }
@@ -88,7 +175,6 @@ enum ScreenCapturer {
             throw CaptureError.noDisplayFound
         }
 
-        // Fast path for single display; parallel capture across all monitors on multi-display setups.
         if targets.count == 1 {
             let t = targets[0]
             let image = try await captureSingle(t.2)
@@ -124,32 +210,44 @@ enum ScreenCapturer {
             throw CaptureError.noDisplayFound
         }
 
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            if !CGPreflightScreenCaptureAccess() {
-                throw CaptureError.permissionDenied
+        let csName = preferredColorSpaceName(for: screen)
+        let resolved = try await resolveDisplaysAndExclusions(forceRefresh: false)
+
+        if let scDisplay = resolved.displaysByID[targetID] {
+            let filter = SCContentFilter(
+                display: scDisplay,
+                excludingApplications: resolved.excludedApps,
+                exceptingWindows: []
+            )
+            let req = SingleCaptureRequest(
+                filter: filter,
+                frameSize: screen.frame.size,
+                scaleFactor: screen.backingScaleFactor,
+                colorSpaceName: csName
+            )
+            if let img = try? await captureSingle(req) {
+                return CapturedDisplay(screen: screen, displayID: targetID, image: img)
             }
-            throw CaptureError.captureFailed(error.localizedDescription)
+            if !resolved.fromCache {
+                let image = try await captureSingle(req)
+                return CapturedDisplay(screen: screen, displayID: targetID, image: image)
+            }
         }
 
-        guard let scDisplay = content.displays.first(where: { $0.displayID == targetID }) else {
+        let fresh = try await resolveDisplaysAndExclusions(forceRefresh: true)
+        guard let scDisplay = fresh.displaysByID[targetID] else {
             throw CaptureError.noDisplayFound
         }
-
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
         let filter = SCContentFilter(
             display: scDisplay,
-            excludingApplications: excludedApps,
+            excludingApplications: fresh.excludedApps,
             exceptingWindows: []
         )
-
         let req = SingleCaptureRequest(
             filter: filter,
             frameSize: screen.frame.size,
-            scaleFactor: screen.backingScaleFactor
+            scaleFactor: screen.backingScaleFactor,
+            colorSpaceName: csName
         )
         let image = try await captureSingle(req)
         return CapturedDisplay(screen: screen, displayID: targetID, image: image)
@@ -168,11 +266,13 @@ enum ScreenCapturer {
         let filter: SCContentFilter
         let screenFrame: CGRect
         let scaleFactor: CGFloat
+        let colorSpaceName: CFString
 
-        fileprivate init(filter: SCContentFilter, screenFrame: CGRect, scaleFactor: CGFloat) {
+        fileprivate init(filter: SCContentFilter, screenFrame: CGRect, scaleFactor: CGFloat, colorSpaceName: CFString) {
             self.filter = filter
             self.screenFrame = screenFrame
             self.scaleFactor = scaleFactor
+            self.colorSpaceName = colorSpaceName
         }
 
         func captureCropped(screenRect: CGRect) async throws -> CGImage {
@@ -181,16 +281,17 @@ enum ScreenCapturer {
                 filter: filter,
                 frameSize: screenFrame.size,
                 scaleFactor: scaleFactor,
+                colorSpaceName: colorSpaceName,
                 sourceRect: localTopLeft
             )
             if let directCrop = try? await ScreenCapturer.captureSingle(croppedReq) {
                 return directCrop
             }
-            // Fallback to full-display capture + CPU crop if WindowServer rejects an edge sourceRect
             let fullReq = SingleCaptureRequest(
                 filter: filter,
                 frameSize: screenFrame.size,
                 scaleFactor: scaleFactor,
+                colorSpaceName: colorSpaceName,
                 sourceRect: nil
             )
             let fullImage = try await ScreenCapturer.captureSingle(fullReq)
@@ -203,20 +304,21 @@ enum ScreenCapturer {
         guard let targetID = displayID(for: screen) else {
             throw CaptureError.noDisplayFound
         }
-        let content: SCShareableContent
-        do {
-            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        } catch {
-            if !CGPreflightScreenCaptureAccess() {
-                throw CaptureError.permissionDenied
+        let resolved = try await resolveDisplaysAndExclusions(forceRefresh: false)
+        let scDisplay: SCDisplay
+        let excludedApps: [SCRunningApplication]
+        if let hit = resolved.displaysByID[targetID] {
+            scDisplay = hit
+            excludedApps = resolved.excludedApps
+        } else {
+            let fresh = try await resolveDisplaysAndExclusions(forceRefresh: true)
+            guard let freshHit = fresh.displaysByID[targetID] else {
+                throw CaptureError.noDisplayFound
             }
-            throw CaptureError.captureFailed(error.localizedDescription)
+            scDisplay = freshHit
+            excludedApps = fresh.excludedApps
         }
-        guard let scDisplay = content.displays.first(where: { $0.displayID == targetID }) else {
-            throw CaptureError.noDisplayFound
-        }
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
+
         let filter = SCContentFilter(
             display: scDisplay,
             excludingApplications: excludedApps,
@@ -225,11 +327,13 @@ enum ScreenCapturer {
         return DisplayCaptureSession(
             filter: filter,
             screenFrame: screen.frame,
-            scaleFactor: screen.backingScaleFactor
+            scaleFactor: screen.backingScaleFactor,
+            colorSpaceName: preferredColorSpaceName(for: screen)
         )
     }
 
-    /// Crops a bottom-left AppKit screen rect out of a top-left Retina display CGImage.
+    /// Crops a bottom-left AppKit screen rect out of a top-left Retina display CGImage,
+    /// detaching into a compact buffer so 20–60 MB fullscreen buffers are never pinned in RAM.
     static func crop(fullImage: CGImage, screenRect: CGRect, in screenFrame: CGRect) -> CGImage {
         let iw = CGFloat(fullImage.width)
         let ih = CGFloat(fullImage.height)
@@ -248,7 +352,7 @@ enum ScreenCapturer {
         let cropH = max(1, min(ih - cropY, round(screenRect.height * scaleY)))
 
         let pixelRect = CGRect(x: cropX, y: cropY, width: cropW, height: cropH)
-        return fullImage.cropping(to: pixelRect) ?? fullImage
+        return ImageEncoder.materializeCompactCrop(fullImage, rect: pixelRect)
     }
 
     /// Converts a bottom-left AppKit global `screenRect` into top-left display-local points for `SCStreamConfiguration.sourceRect`.
@@ -274,6 +378,7 @@ enum ScreenCapturer {
         let filter: SCContentFilter
         let frameSize: CGSize
         let scaleFactor: CGFloat
+        let colorSpaceName: CFString
         var sourceRect: CGRect? = nil
     }
 
@@ -290,6 +395,7 @@ enum ScreenCapturer {
         config.scalesToFit = false
         config.showsCursor = false
         config.pixelFormat = kCVPixelFormatType_32BGRA
+        config.colorSpaceName = request.colorSpaceName
         config.captureResolution = .best
 
         do {

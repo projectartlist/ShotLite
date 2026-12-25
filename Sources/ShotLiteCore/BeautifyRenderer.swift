@@ -350,7 +350,7 @@ public enum BeautifyRenderer {
             let outH = max(32, Int((fullCanvas.height * previewScale).rounded()))
             let unit = baseScale * previewScale
 
-            let cs = sRGBSpace
+            let cs = ImageEncoder.preferredRGBColorSpace(for: source)
             guard let ctx = CGContext(
                 data: nil,
                 width: outW,
@@ -380,10 +380,14 @@ public enum BeautifyRenderer {
             // 1. Rich Multi-Orb Aurora Mesh Backdrop
             drawMeshBackdrop(in: ctx, rect: canvasRect, palette: palette, colorSpace: cs)
 
-            // 2. Subtle organic film grain from cached tile (eliminates gradient banding & adds keynote polish)
-            if config.grainAmount > 0.01, let grainTile = cachedGrainTile {
+            // 2. Subtle organic film grain + anti-banding micro-dither from cached tile
+            // (Even at 0% grain slider, a 1.6% overlay micro-dither breaks 8-bit dark mesh Mach bands imperceptibly)
+            if let grainTile = cachedGrainTile {
+                let grainAlpha = config.grainAmount > 0.01
+                    ? min(0.42, config.grainAmount * 0.62)
+                    : 0.016
                 ctx.saveGState()
-                ctx.setAlpha(min(0.42, config.grainAmount * 0.62))
+                ctx.setAlpha(grainAlpha)
                 ctx.setBlendMode(.overlay)
                 ctx.draw(grainTile, in: CGRect(x: 0, y: 0, width: 128, height: 128), byTiling: true)
                 ctx.restoreGState()

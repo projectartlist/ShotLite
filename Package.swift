@@ -16,6 +16,7 @@ let package = Package(
             name: "ShotLiteCore",
             path: "Sources/ShotLiteCore",
             linkerSettings: [
+                .linkedFramework("Accelerate"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("ImageIO"),

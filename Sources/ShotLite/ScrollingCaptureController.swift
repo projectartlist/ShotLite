@@ -147,6 +147,7 @@ final class ScrollingCaptureController {
             backing: .buffered,
             defer: false
         )
+        panel.isOneShot = true
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false
@@ -159,9 +160,11 @@ final class ScrollingCaptureController {
 
         let host = NSView(frame: NSRect(origin: .zero, size: panelRect.size))
         host.wantsLayer = true
+        host.layer?.contentsScale = 1.0
         let innerRect = CGRect(x: outset, y: outset, width: rect.width, height: rect.height)
 
         let darkHalo = CAShapeLayer()
+        darkHalo.contentsScale = 1.0
         darkHalo.fillColor = nil
         darkHalo.strokeColor = NSColor.black.withAlphaComponent(0.70).cgColor
         darkHalo.lineWidth = 3.5
@@ -169,11 +172,18 @@ final class ScrollingCaptureController {
         host.layer?.addSublayer(darkHalo)
 
         let accentStroke = CAShapeLayer()
+        accentStroke.contentsScale = 1.0
         accentStroke.fillColor = nil
         accentStroke.strokeColor = StudioTheme.accent.cgColor
         accentStroke.lineWidth = 1.5
         accentStroke.lineDashPattern = [7, 4]
         accentStroke.path = CGPath(roundedRect: innerRect, cornerWidth: 3, cornerHeight: 3, transform: nil)
+        let march = CABasicAnimation(keyPath: "lineDashPhase")
+        march.fromValue = 0.0
+        march.toValue = -22.0
+        march.duration = 0.85
+        march.repeatCount = .infinity
+        accentStroke.add(march, forKey: "shotlite.marchingAnts")
         host.layer?.addSublayer(accentStroke)
 
         panel.contentView = host

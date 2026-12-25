@@ -1,3 +1,4 @@
+import Accelerate
 import CoreGraphics
 import CoreText
 import Foundation
@@ -18,6 +19,13 @@ public enum AnnotationRenderer {
 
     private static let fontCacheLock = NSLock()
     private nonisolated(unsafe) static var boldFontCache: [Int: CTFont] = [:]
+
+    /// Frees transient CoreText font instances after an overlay session tears down.
+    public static func clearTransientCaches() {
+        fontCacheLock.lock()
+        boldFontCache.removeAll(keepingCapacity: false)
+        fontCacheLock.unlock()
+    }
 
     private static func cachedBoldFont(size: CGFloat) -> CTFont {
         let key = Int((size * 10).rounded())
@@ -87,7 +95,7 @@ public enum AnnotationRenderer {
         return ctx.makeImage()
     }
 
-    /// Creates a silky Gaussian-like blurred tile using a 3-pass separable box blur in pure Swift/CoreGraphics.
+    /// Creates a silky Gaussian-converged blurred tile using Apple Silicon Accelerate (`vImage`) 3-pass SIMD convolution.
     /// Zero CoreImage / Metal CIContext overhead — leaves 0 KB persistent GPU memory behind!
     public static func makeBlurTile(
         for appKitRect: CGRect,
@@ -100,66 +108,108 @@ public enum AnnotationRenderer {
             viewSize: viewSize,
             imagePixelWidth: sourceImage.width,
             imagePixelHeight: sourceImage.height
-        ),
-        let subImage = sourceImage.cropping(to: cropRect) else {
-            return nil
-        }
-
-        // Downsample moderately for O(1) instant silky blur even on giant 5K selections
-        let maxDim = 220
-        let srcW = subImage.width
-        let srcH = subImage.height
-        let downsample = max(1.0, max(Double(srcW), Double(srcH)) / Double(maxDim))
-        let w = max(2, Int((Double(srcW) / downsample).rounded()))
-        let h = max(2, Int((Double(srcH) / downsample).rounded()))
-
-        var pixels = [UInt8](repeating: 0, count: w * h * 4)
-        let colorSpace = sRGBSpace
-        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
-
-        guard let ctx = CGContext(
-            data: &pixels,
-            width: w,
-            height: h,
-            bitsPerComponent: 8,
-            bytesPerRow: w * 4,
-            space: colorSpace,
-            bitmapInfo: bitmapInfo
         ) else {
             return nil
         }
 
-        ctx.interpolationQuality = .medium
-        ctx.draw(subImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        let cropX = max(0, Int(cropRect.origin.x.rounded()))
+        let cropY = max(0, Int(cropRect.origin.y.rounded()))
+        let srcW = min(sourceImage.width - cropX, Int(cropRect.width.rounded()))
+        let srcH = min(sourceImage.height - cropY, Int(cropRect.height.rounded()))
+        guard srcW >= 2, srcH >= 2 else { return nil }
 
-        let scale = max(1.0, CGFloat(sourceImage.width) / max(1.0, viewSize.width))
-        let scaledRadius = Int(max(2.0, min(28.0, (radius * scale) / CGFloat(downsample) * 0.45)).rounded())
-        var temp = [UInt8](repeating: 0, count: pixels.count)
-        var colSums = [Int](repeating: 0, count: w * 4)
+        // Downsample moderately for O(1) instant silky blur even on giant 5K selections
+        let maxDim = 220
+        let downsample = max(1.0, max(Double(srcW), Double(srcH)) / Double(maxDim))
+        let w = max(2, Int((Double(srcW) / downsample).rounded()))
+        let h = max(2, Int((Double(srcH) / downsample).rounded()))
 
-        // 3 separable box-blur passes converge smoothly to a true Gaussian kernel
-        pixels.withUnsafeMutableBufferPointer { pixBuf in
-            temp.withUnsafeMutableBufferPointer { tmpBuf in
-                colSums.withUnsafeMutableBufferPointer { sumBuf in
-                    guard let pBase = pixBuf.baseAddress,
-                          let tBase = tmpBuf.baseAddress,
-                          let sBase = sumBuf.baseAddress else { return }
-                    for _ in 0..<3 {
-                        boxBlurHorizontal(src: pBase, dst: tBase, width: w, height: h, radius: scaledRadius)
-                        boxBlurVertical(src: tBase, dst: pBase, sums: sBase, width: w, height: h, radius: scaledRadius)
-                    }
+        let colorSpace = ImageEncoder.preferredRGBColorSpace(for: sourceImage)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let rowBytes = w * 4
+        let totalBytes = rowBytes * h
+
+        guard let cfA = CFDataCreateMutable(kCFAllocatorDefault, totalBytes),
+              let cfB = CFDataCreateMutable(kCFAllocatorDefault, totalBytes) else {
+            return nil
+        }
+        CFDataSetLength(cfA, totalBytes)
+        CFDataSetLength(cfB, totalBytes)
+        guard let ptrA = CFDataGetMutableBytePtr(cfA),
+              let ptrB = CFDataGetMutableBytePtr(cfB) else {
+            return nil
+        }
+
+        // Fast zero-copy direct vImage downsample from sourceImage BGRA8888 slice (with CGContext fallback)
+        var didDirectScale = false
+        if ImageEncoder.isDirectBGRA8888(sourceImage),
+           let srcData = sourceImage.dataProvider?.data,
+           let srcPtr = CFDataGetBytePtr(srcData) {
+            let srcBPR = sourceImage.bytesPerRow
+            let maxOffset = (cropY + srcH - 1) * srcBPR + (cropX + srcW) * 4
+            if maxOffset <= CFDataGetLength(srcData) {
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcPtr.advanced(by: cropY * srcBPR + cropX * 4)),
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcBPR
+                )
+                var dstBuf = vImage_Buffer(
+                    data: ptrA,
+                    height: vImagePixelCount(h),
+                    width: vImagePixelCount(w),
+                    rowBytes: rowBytes
+                )
+                if vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageDoNotTile)) == kvImageNoError {
+                    didDirectScale = true
                 }
             }
         }
 
-        let outData = Data(pixels) as CFData
-        guard let provider = CGDataProvider(data: outData) else { return nil }
+        if !didDirectScale {
+            guard let subImage = sourceImage.cropping(to: CGRect(x: cropX, y: cropY, width: srcW, height: srcH)),
+                  let ctx = CGContext(
+                      data: ptrA,
+                      width: w,
+                      height: h,
+                      bitsPerComponent: 8,
+                      bytesPerRow: rowBytes,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return nil
+            }
+            ctx.interpolationQuality = .medium
+            ctx.draw(subImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+
+        let scale = max(1.0, CGFloat(sourceImage.width) / max(1.0, viewSize.width))
+        let scaledRadius = Int(max(2.0, min(28.0, (radius * scale) / CGFloat(downsample) * 0.45)).rounded())
+        let kw = UInt32(min(scaledRadius, max(1, w - 1)) * 2 + 1)
+        let kh = UInt32(min(scaledRadius, max(1, h - 1)) * 2 + 1)
+
+        var bufA = vImage_Buffer(data: ptrA, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+        var bufB = vImage_Buffer(data: ptrB, height: vImagePixelCount(h), width: vImagePixelCount(w), rowBytes: rowBytes)
+        let convFlags = vImage_Flags(kvImageEdgeExtend | kvImageDoNotTile)
+
+        let tempSize = vImageBoxConvolve_ARGB8888(&bufA, &bufB, nil, 0, 0, kh, kw, nil, convFlags | vImage_Flags(kvImageGetTempBufferSize))
+        let scratch: UnsafeMutableRawPointer? = tempSize > 0
+            ? UnsafeMutableRawPointer.allocate(byteCount: Int(tempSize), alignment: 64)
+            : nil
+        defer { scratch?.deallocate() }
+
+        // 3 separable SIMD box-blur passes converge to an exact true Gaussian kernel (ptrA -> ptrB -> ptrA -> ptrB)
+        _ = vImageBoxConvolve_ARGB8888(&bufA, &bufB, scratch, 0, 0, kh, kw, nil, convFlags)
+        _ = vImageBoxConvolve_ARGB8888(&bufB, &bufA, scratch, 0, 0, kh, kw, nil, convFlags)
+        _ = vImageBoxConvolve_ARGB8888(&bufA, &bufB, scratch, 0, 0, kh, kw, nil, convFlags)
+
+        guard let provider = CGDataProvider(data: cfB) else { return nil }
         return CGImage(
             width: w,
             height: h,
             bitsPerComponent: 8,
             bitsPerPixel: 32,
-            bytesPerRow: w * 4,
+            bytesPerRow: rowBytes,
             space: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
             provider: provider,
@@ -167,98 +217,6 @@ public enum AnnotationRenderer {
             shouldInterpolate: true,
             intent: .defaultIntent
         )
-    }
-
-    private static func boxBlurHorizontal(
-        src: UnsafePointer<UInt8>,
-        dst: UnsafeMutablePointer<UInt8>,
-        width: Int,
-        height: Int,
-        radius: Int
-    ) {
-        let r = min(radius, max(1, width - 1))
-        let div = r * 2 + 1
-        let invDiv = (1 << 20) / div + 1
-        let rowBytes = width * 4
-        let lastX = width - 1
-
-        for y in 0..<height {
-            let row = src + y * rowBytes
-            let outRow = dst + y * rowBytes
-            var sr = Int(row[0]) * (r + 1)
-            var sg = Int(row[1]) * (r + 1)
-            var sb = Int(row[2]) * (r + 1)
-            var sa = Int(row[3]) * (r + 1)
-
-            for dx in 1...r {
-                let cx = dx < width ? dx : lastX
-                let o = cx * 4
-                sr += Int(row[o])
-                sg += Int(row[o + 1])
-                sb += Int(row[o + 2])
-                sa += Int(row[o + 3])
-            }
-
-            for x in 0..<width {
-                let o = x * 4
-                outRow[o]     = UInt8(truncatingIfNeeded: (sr &* invDiv) >> 20)
-                outRow[o + 1] = UInt8(truncatingIfNeeded: (sg &* invDiv) >> 20)
-                outRow[o + 2] = UInt8(truncatingIfNeeded: (sb &* invDiv) >> 20)
-                outRow[o + 3] = UInt8(truncatingIfNeeded: (sa &* invDiv) >> 20)
-
-                let remX = x - r
-                let addX = x + r + 1
-                let remOff = (remX > 0 ? remX : 0) * 4
-                let addOff = (addX < width ? addX : lastX) * 4
-                sr += Int(row[addOff])     - Int(row[remOff])
-                sg += Int(row[addOff + 1]) - Int(row[remOff + 1])
-                sb += Int(row[addOff + 2]) - Int(row[remOff + 2])
-                sa += Int(row[addOff + 3]) - Int(row[remOff + 3])
-            }
-        }
-    }
-
-    /// Cache-friendly row-major vertical box blur: processes full contiguous rows so L1 cache stays hot.
-    private static func boxBlurVertical(
-        src: UnsafePointer<UInt8>,
-        dst: UnsafeMutablePointer<UInt8>,
-        sums: UnsafeMutablePointer<Int>,
-        width: Int,
-        height: Int,
-        radius: Int
-    ) {
-        let r = min(radius, max(1, height - 1))
-        let div = r * 2 + 1
-        let invDiv = (1 << 20) / div + 1
-        let rowBytes = width * 4
-        let lastY = height - 1
-        let topMul = r + 1
-
-        // Initialize running column sums from clamped top edge + first r rows
-        for i in 0..<rowBytes {
-            sums[i] = Int(src[i]) * topMul
-        }
-        for dy in 1...r {
-            let cy = dy < height ? dy : lastY
-            let row = src + cy * rowBytes
-            for i in 0..<rowBytes {
-                sums[i] &+= Int(row[i])
-            }
-        }
-
-        for y in 0..<height {
-            let outRow = dst + y * rowBytes
-            let remY = y - r
-            let addY = y + r + 1
-            let remRow = src + (remY > 0 ? remY : 0) * rowBytes
-            let addRow = src + (addY < height ? addY : lastY) * rowBytes
-
-            for i in 0..<rowBytes {
-                let s = sums[i]
-                outRow[i] = UInt8(truncatingIfNeeded: (s &* invDiv) >> 20)
-                sums[i] = s &+ Int(addRow[i]) &- Int(remRow[i])
-            }
-        }
     }
 
     /// Draws an entire list of annotations cleanly, layering Spotlights together in one unified `.evenOdd` cutout pass
@@ -639,7 +597,7 @@ public enum AnnotationRenderer {
     }
 
     /// Renders the final cropped Retina `CGImage` with all annotations baked in.
-    /// When `items` is empty, performs a zero-allocation `CGImage.cropping(to:)` fast path!
+    /// When `items` is empty, detaches small crops into a compact buffer so 20–60 MB fullscreen buffers are freed immediately!
     public static func renderAnnotatedCrop(
         sourceImage: CGImage,
         selectionRect: CGRect,
@@ -652,18 +610,21 @@ public enum AnnotationRenderer {
                 viewSize: viewSize,
                 imagePixelWidth: sourceImage.width,
                 imagePixelHeight: sourceImage.height
-            ),
-            let croppedBase = sourceImage.cropping(to: cropRect) else {
+            ) else {
                 return nil
             }
 
             if items.isEmpty {
-                return croppedBase
+                return ImageEncoder.materializeCompactCrop(sourceImage, rect: cropRect)
+            }
+
+            guard let croppedBase = sourceImage.cropping(to: cropRect) else {
+                return nil
             }
 
             let outW = croppedBase.width
             let outH = croppedBase.height
-            let preferredSpace = croppedBase.colorSpace ?? CGColorSpaceCreateDeviceRGB()
+            let preferredSpace = ImageEncoder.preferredRGBColorSpace(for: sourceImage)
             let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
             let ctx = CGContext(

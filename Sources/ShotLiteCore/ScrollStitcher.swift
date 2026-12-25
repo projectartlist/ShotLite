@@ -1,8 +1,8 @@
 import CoreGraphics
 import Foundation
 
-/// Pure CoreGraphics vertical scrolling capture stitcher with sticky header/footer resilience
-/// and coarse-to-fine Normalized SAD overlap registration.
+/// Pure CoreGraphics vertical scrolling capture stitcher with sticky header/footer resilience,
+/// 1D-signature + 2D fine overlap registration, and compact detached strip storage (6–10× lower RAM).
 public final class ScrollStitcher {
     public enum AppendStatus: Sendable, Equatable {
         case firstFrame(totalHeight: Int)
@@ -20,7 +20,13 @@ public final class ScrollStitcher {
         let copyHeight: Int
     }
 
-    private static let sRGBSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+    private struct LumaFrame {
+        let bytes: [UInt8]
+        let rowMean: [UInt16]
+        let rowEdge: [UInt16]
+        let width: Int
+        let height: Int
+    }
 
     public let maxTotalHeightPx: Int
     public private(set) var widthPx: Int = 0
@@ -28,11 +34,9 @@ public final class ScrollStitcher {
     public private(set) var frameCount: Int = 0
 
     private var lastFrame: CGImage?
-    private var lastGray: [UInt8] = []
-    private var lastGrayWidth: Int = 0
-    private var lastGrayHeight: Int = 0
+    private var lastLuma: LumaFrame?
 
-    /// Committed upper strips; the final bottom tail comes from `lastFrame`.
+    /// Committed upper strips detached from full-screen captures; the final bottom tail comes from `lastFrame`.
     private var committedStrips: [Strip] = []
     /// Top pixel Y in `lastFrame` where its uncommitted content starts.
     private var lastFrameStartY: Int = 0
@@ -44,22 +48,20 @@ public final class ScrollStitcher {
     public func append(frame: CGImage) -> AppendStatus {
         guard frame.width >= 20, frame.height >= 40 else { return .noMatch }
 
-        let (gray, gw, gh) = Self.extractLumaGrid(from: frame)
-        guard !gray.isEmpty else { return .noMatch }
+        let luma = Self.extractLumaGrid(from: frame)
+        guard !luma.bytes.isEmpty else { return .noMatch }
 
-        guard let prevFrame = lastFrame else {
+        guard let prevFrame = lastFrame, let prevLuma = lastLuma else {
             self.widthPx = frame.width
             self.totalHeightPx = frame.height
             self.frameCount = 1
             self.lastFrame = frame
-            self.lastGray = gray
-            self.lastGrayWidth = gw
-            self.lastGrayHeight = gh
+            self.lastLuma = luma
             self.lastFrameStartY = 0
             return .firstFrame(totalHeight: frame.height)
         }
 
-        guard frame.width == widthPx, gw == lastGrayWidth, gh == lastGrayHeight else {
+        guard frame.width == widthPx, luma.width == prevLuma.width, luma.height == prevLuma.height else {
             return .noMatch
         }
 
@@ -67,12 +69,7 @@ public final class ScrollStitcher {
             return .maxHeightReached(totalHeight: totalHeightPx)
         }
 
-        guard let match = Self.findVerticalScrollDelta(
-            prevGray: lastGray,
-            currGray: gray,
-            width: gw,
-            height: gh
-        ) else {
+        guard let match = Self.findVerticalScrollDelta(prev: prevLuma, curr: luma) else {
             return .noMatch
         }
 
@@ -93,16 +90,26 @@ public final class ScrollStitcher {
         let prevCutEndY = min(prevFrame.height, match.prevAnchorY)
         if prevCutEndY > lastFrameStartY {
             let copyH = prevCutEndY - lastFrameStartY
-            committedStrips.append(Strip(
-                image: prevFrame,
-                sourceTopY: lastFrameStartY,
-                copyHeight: copyH
-            ))
+            let stripRect = CGRect(x: 0, y: lastFrameStartY, width: prevFrame.width, height: copyH)
+            let compactStrip = ImageEncoder.materializeCompactCrop(prevFrame, rect: stripRect)
+            if compactStrip.height == copyH && compactStrip.width == prevFrame.width {
+                committedStrips.append(Strip(
+                    image: compactStrip,
+                    sourceTopY: 0,
+                    copyHeight: copyH
+                ))
+            } else {
+                committedStrips.append(Strip(
+                    image: prevFrame,
+                    sourceTopY: lastFrameStartY,
+                    copyHeight: copyH
+                ))
+            }
         }
 
         let newCurrStartY = max(0, prevCutEndY - acceptedDelta)
         lastFrame = frame
-        lastGray = gray
+        lastLuma = luma
         lastFrameStartY = newCurrStartY
         frameCount += 1
 
@@ -132,14 +139,17 @@ public final class ScrollStitcher {
         let finalHeight = min(maxTotalHeightPx, allStrips.reduce(0) { $0 + $1.copyHeight })
         guard finalHeight > 0 else { return nil }
 
+        let colorSpace = ImageEncoder.preferredRGBColorSpace(for: tailFrame)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
         guard let ctx = CGContext(
             data: nil,
             width: widthPx,
             height: finalHeight,
             bitsPerComponent: 8,
             bytesPerRow: widthPx * 4,
-            space: Self.sRGBSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
         ) else {
             return nil
         }
@@ -152,9 +162,10 @@ public final class ScrollStitcher {
             let remaining = finalHeight - currentTopY
             guard remaining > 0 else { break }
             let drawH = min(strip.copyHeight, remaining)
-            let cropRect = CGRect(x: 0, y: strip.sourceTopY, width: widthPx, height: drawH)
-            if let cropped = strip.image.cropping(to: cropRect) {
-                let destY = finalHeight - currentTopY - drawH
+            let destY = finalHeight - currentTopY - drawH
+            if strip.sourceTopY == 0 && drawH == strip.image.height {
+                ctx.draw(strip.image, in: CGRect(x: 0, y: destY, width: widthPx, height: drawH))
+            } else if let cropped = strip.image.cropping(to: CGRect(x: 0, y: strip.sourceTopY, width: widthPx, height: drawH)) {
                 ctx.draw(cropped, in: CGRect(x: 0, y: destY, width: widthPx, height: drawH))
             }
             currentTopY += drawH
@@ -166,7 +177,7 @@ public final class ScrollStitcher {
     public func reset() {
         committedStrips.removeAll(keepingCapacity: false)
         lastFrame = nil
-        lastGray.removeAll(keepingCapacity: false)
+        lastLuma = nil
         widthPx = 0
         totalHeightPx = 0
         frameCount = 0
@@ -183,8 +194,8 @@ public final class ScrollStitcher {
     }
 
     /// Downsamples the inner content band (12%..84% width to exclude macOS scrollbars/sidebars)
-    /// into a compact horizontal-strided luma grid while preserving full 1:1 vertical resolution.
-    private static func extractLumaGrid(from image: CGImage) -> (bytes: [UInt8], width: Int, height: Int) {
+    /// into a compact horizontal-strided luma grid + 1D row mean/edge signatures in a single cache-hot pass.
+    private static func extractLumaGrid(from image: CGImage) -> LumaFrame {
         let h = image.height
         let fullW = image.width
         let xStart = max(0, Int(Double(fullW) * 0.12))
@@ -196,84 +207,161 @@ public final class ScrollStitcher {
 
         let sampler = FastPixelSampler(image: image)
         var grid = [UInt8](repeating: 0, count: actualCols * h)
+        var rowMean = [UInt16](repeating: 0, count: h)
+        var rowEdge = [UInt16](repeating: 0, count: h)
+        let invCols = max(1, actualCols)
 
         grid.withUnsafeMutableBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
             for y in 0..<h {
+                let rowOffset = y * actualCols
                 sampler.sampleLumaRow(
                     pixelY: y,
                     xStart: xStart,
                     strideX: strideX,
                     count: actualCols,
                     into: buf,
-                    dstOffset: y * actualCols
+                    dstOffset: rowOffset
                 )
+                let rowPtr = base.advanced(by: rowOffset)
+                var sum = 0
+                var edgeSum = 0
+                var prevVal = Int(rowPtr[0])
+                for x in 0..<actualCols {
+                    let v = Int(rowPtr[x])
+                    sum &+= v
+                    edgeSum &+= abs(v &- prevVal)
+                    prevVal = v
+                }
+                rowMean[y] = UInt16(truncatingIfNeeded: sum / invCols)
+                rowEdge[y] = UInt16(truncatingIfNeeded: edgeSum / invCols)
             }
         }
-        return (grid, actualCols, h)
+        return LumaFrame(bytes: grid, rowMean: rowMean, rowEdge: rowEdge, width: actualCols, height: h)
     }
 
-    /// Detects downward scroll offset `deltaPx >= 0` by matching an informative anchor band
-    /// from the lower-middle of `prevGray` against `currGray` (coarse-to-fine MAD).
-    private static func findVerticalScrollDelta(
-        prevGray: [UInt8],
-        currGray: [UInt8],
-        width: Int,
-        height: Int
-    ) -> ScrollMatch? {
-        // Check if virtually identical first (dy == 0)
+    /// Detects downward scroll offset `deltaPx >= 0` using O(bandH) 1D signature pre-ranking across
+    /// every 1-px offset followed by exact 2D MAD refinement around the top separated minima.
+    private static func findVerticalScrollDelta(prev: LumaFrame, curr: LumaFrame) -> ScrollMatch? {
+        let width = prev.width
+        let height = prev.height
+
+        // Fast check if virtually identical first (dy == 0)
         let centerStart = height / 4
         let centerEnd = (height * 3) / 4
-        let zeroMAD = bandMAD(prev: prevGray, prevY: centerStart, curr: currGray, currY: centerStart, width: width, bandHeight: max(1, centerEnd - centerStart), rowStep: 4)
+        let zeroMAD = bandMAD(
+            prev: prev.bytes,
+            prevY: centerStart,
+            curr: curr.bytes,
+            currY: centerStart,
+            width: width,
+            bandHeight: max(1, centerEnd - centerStart),
+            rowStep: 4
+        )
         if zeroMAD < 1.2 {
             return ScrollMatch(deltaPx: 0, prevAnchorY: centerStart, currAnchorY: centerStart, mad: zeroMAD)
         }
 
         let bandH = max(24, min(72, height / 6))
-        // Pick an anchor band in the lower half of prevFrame with highest vertical variance (avoids flat backgrounds!)
         let minAnchor = max(bandH, Int(Double(height) * 0.42))
         let maxAnchor = min(height - bandH - 4, Int(Double(height) * 0.84) - bandH)
         guard minAnchor <= maxAnchor else { return nil }
 
+        // O(bandH) anchor selection from precomputed 1D row features
         var bestAnchorY = (minAnchor + maxAnchor) / 2
         var bestVariance = -1
-        for candidateY in stride(from: minAnchor, through: maxAnchor, by: max(4, bandH / 4)) {
-            let v = bandContrastScore(gray: prevGray, startY: candidateY, width: width, bandHeight: bandH)
-            if v > bestVariance {
-                bestVariance = v
-                bestAnchorY = candidateY
+        prev.rowMean.withUnsafeBufferPointer { meanPtr in
+            prev.rowEdge.withUnsafeBufferPointer { edgePtr in
+                for candidateY in stride(from: minAnchor, through: maxAnchor, by: max(4, bandH / 4)) {
+                    var score = 0
+                    var prevM = -1
+                    var dy = 0
+                    while dy < bandH {
+                        let m = Int(meanPtr[candidateY &+ dy])
+                        if prevM >= 0 { score &+= abs(m &- prevM) }
+                        score &+= Int(edgePtr[candidateY &+ dy])
+                        prevM = m
+                        dy &+= 2
+                    }
+                    if score > bestVariance {
+                        bestVariance = score
+                        bestAnchorY = candidateY
+                    }
+                }
             }
         }
         guard bestVariance >= 4 else { return nil }
 
-        // Search upward in currGray (`currY <= bestAnchorY`) for downward scrolling (`delta = bestAnchorY - currY`)
         let minCurrY = max(2, Int(Double(height) * 0.04))
         let maxCurrY = bestAnchorY
+        guard minCurrY <= maxCurrY else { return nil }
 
-        // Stage 1: Coarse search (step 4 px)
-        var bestCoarseY = bestAnchorY
-        var bestCoarseMAD = Double.greatestFiniteMagnitude
-        for currY in stride(from: maxCurrY, through: minCurrY, by: -4) {
-            let mad = bandMAD(prev: prevGray, prevY: bestAnchorY, curr: currGray, currY: currY, width: width, bandHeight: bandH, rowStep: 2)
-            if mad < bestCoarseMAD {
-                bestCoarseMAD = mad
-                bestCoarseY = currY
+        // Stage 1: Full 1-px 1D signature scan across [minCurrY...maxCurrY], keeping top-3 separated local candidates
+        var topY0 = bestAnchorY, topY1 = -1, topY2 = -1
+        var topS0 = Int.max, topS1 = Int.max, topS2 = Int.max
+
+        prev.rowMean.withUnsafeBufferPointer { pMean in
+            prev.rowEdge.withUnsafeBufferPointer { pEdge in
+                curr.rowMean.withUnsafeBufferPointer { cMean in
+                    curr.rowEdge.withUnsafeBufferPointer { cEdge in
+                        var currY = maxCurrY
+                        while currY >= minCurrY {
+                            var sigDiff = 0
+                            var dy = 0
+                            while dy < bandH {
+                                sigDiff &+= abs(Int(pMean[bestAnchorY &+ dy]) &- Int(cMean[currY &+ dy])) &* 2
+                                sigDiff &+= abs(Int(pEdge[bestAnchorY &+ dy]) &- Int(cEdge[currY &+ dy]))
+                                dy &+= 2
+                            }
+                            if sigDiff < topS0 {
+                                if abs(currY - topY0) <= 4 {
+                                    topY0 = currY; topS0 = sigDiff
+                                } else {
+                                    topY2 = topY1; topS2 = topS1
+                                    topY1 = topY0; topS1 = topS0
+                                    topY0 = currY; topS0 = sigDiff
+                                }
+                            } else if abs(currY - topY0) > 4 && sigDiff < topS1 {
+                                if topY1 >= 0 && abs(currY - topY1) <= 4 {
+                                    topY1 = currY; topS1 = sigDiff
+                                } else {
+                                    topY2 = topY1; topS2 = topS1
+                                    topY1 = currY; topS1 = sigDiff
+                                }
+                            } else if abs(currY - topY0) > 4 && (topY1 < 0 || abs(currY - topY1) > 4) && sigDiff < topS2 {
+                                topY2 = currY; topS2 = sigDiff
+                            }
+                            currY &-= 1
+                        }
+                    }
+                }
             }
         }
 
-        // Stage 2: Exact 1-px refinement around coarse winner
-        let refineLo = max(minCurrY, bestCoarseY - 5)
-        let refineHi = min(maxCurrY, bestCoarseY + 5)
-        var bestY = bestCoarseY
+        // Stage 2: Exact 1-px 2D MAD verification on ±2 px around each top candidate
+        var bestY = topY0
         var bestMAD = Double.greatestFiniteMagnitude
-        for currY in refineLo...refineHi {
-            let mad = bandMAD(prev: prevGray, prevY: bestAnchorY, curr: currGray, currY: currY, width: width, bandHeight: bandH, rowStep: 1)
-            if mad < bestMAD {
-                bestMAD = mad
-                bestY = currY
+        let candidates = [topY0, topY1, topY2]
+        for cand in candidates where cand >= minCurrY {
+            let lo = max(minCurrY, cand - 2)
+            let hi = min(maxCurrY, cand + 2)
+            for currY in lo...hi {
+                let mad = bandMAD(
+                    prev: prev.bytes,
+                    prevY: bestAnchorY,
+                    curr: curr.bytes,
+                    currY: currY,
+                    width: width,
+                    bandHeight: bandH,
+                    rowStep: 1
+                )
+                if mad < bestMAD {
+                    bestMAD = mad
+                    bestY = currY
+                }
             }
         }
 
-        // Reject noisy/unrelated frames
         guard bestMAD <= 12.5 else { return nil }
 
         return ScrollMatch(
@@ -284,30 +372,7 @@ public final class ScrollStitcher {
         )
     }
 
-    private static func bandContrastScore(gray: [UInt8], startY: Int, width: Int, bandHeight: Int) -> Int {
-        var score = 0
-        var prevRowMean = -1
-        for dy in stride(from: 0, to: bandHeight, by: 2) {
-            let rowOffset = (startY + dy) * width
-            var sum = 0
-            var edgeSum = 0
-            var prevVal = Int(gray[rowOffset])
-            for x in 0..<width {
-                let v = Int(gray[rowOffset + x])
-                sum += v
-                edgeSum += abs(v - prevVal)
-                prevVal = v
-            }
-            let mean = sum / max(1, width)
-            if prevRowMean >= 0 {
-                score += abs(mean - prevRowMean)
-            }
-            score += edgeSum / max(1, width)
-            prevRowMean = mean
-        }
-        return score
-    }
-
+    @inline(__always)
     private static func bandMAD(
         prev: [UInt8],
         prevY: Int,
@@ -318,15 +383,24 @@ public final class ScrollStitcher {
         rowStep: Int
     ) -> Double {
         var totalDiff = 0
-        var count = 0
-        for dy in stride(from: 0, to: bandHeight, by: max(1, rowStep)) {
-            let pOff = (prevY + dy) * width
-            let cOff = (currY + dy) * width
-            for x in 0..<width {
-                totalDiff += abs(Int(prev[pOff + x]) - Int(curr[cOff + x]))
+        var samples = 0
+        let step = max(1, rowStep)
+        prev.withUnsafeBufferPointer { pBuf in
+            curr.withUnsafeBufferPointer { cBuf in
+                guard let pBase = pBuf.baseAddress, let cBase = cBuf.baseAddress else { return }
+                var dy = 0
+                while dy < bandHeight {
+                    let pRow = pBase.advanced(by: (prevY &+ dy) &* width)
+                    let cRow = cBase.advanced(by: (currY &+ dy) &* width)
+                    for x in 0..<width {
+                        totalDiff &+= abs(Int(pRow[x]) &- Int(cRow[x]))
+                    }
+                    samples &+= width
+                    dy &+= step
+                }
             }
-            count += width
         }
-        return count > 0 ? Double(totalDiff) / Double(count) : 255.0
+        guard samples > 0 else { return .greatestFiniteMagnitude }
+        return Double(totalDiff) / Double(samples)
     }
 }

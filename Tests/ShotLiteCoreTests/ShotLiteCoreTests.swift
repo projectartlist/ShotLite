@@ -1013,4 +1013,170 @@ struct ShotLiteCoreTests {
 
         #expect(ImageEncoder.decodeRawBGRA(malicious) == nil)
     }
+
+    @Test("FastGIFEncoder streams delta sub-rects, identical frames, and scene-change local palettes cleanly")
+    func fastGIFEncoderStreamingAndSceneChangeRoundTrip() throws {
+        let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+        func makeFrame(bg: (CGFloat, CGFloat, CGFloat), boxX: Int, boxColor: (CGFloat, CGFloat, CGFloat)) throws -> CGImage {
+            let ctx = try #require(
+                CGContext(data: nil, width: 160, height: 100, bitsPerComponent: 8, bytesPerRow: 160 * 4, space: cs, bitmapInfo: bitmapInfo)
+            )
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [bg.0, bg.1, bg.2, 1.0])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: 160, height: 100))
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [boxColor.0, boxColor.1, boxColor.2, 1.0])!)
+            ctx.fill(CGRect(x: boxX, y: 30, width: 28, height: 24))
+            return try #require(ctx.makeImage())
+        }
+
+        let f0 = try makeFrame(bg: (0.08, 0.10, 0.16), boxX: 16, boxColor: (0.18, 0.72, 0.96))
+        let f1 = try makeFrame(bg: (0.08, 0.10, 0.16), boxX: 16, boxColor: (0.18, 0.72, 0.96)) // identical -> coalesced in streaming
+        let f2 = try makeFrame(bg: (0.08, 0.10, 0.16), boxX: 52, boxColor: (0.18, 0.72, 0.96)) // dirty delta sub-rect
+        let f3 = try makeFrame(bg: (0.94, 0.32, 0.14), boxX: 96, boxColor: (0.12, 0.92, 0.42)) // major scene change -> local palette
+
+        let enc = try FastGIFEncoder(maxDimension: 120)
+        enc.addFrame(f0, presentationTimeSeconds: 0.00)
+        enc.addFrame(f1, presentationTimeSeconds: 0.05)
+        enc.addFrame(f2, presentationTimeSeconds: 0.10)
+        enc.addFrame(f3, presentationTimeSeconds: 0.15)
+
+        let gifData = try #require(enc.finalize(trailingFrameDuration: 0.05))
+        // 4 input frames with f1 identical to f0 -> coalesced into 3 emitted frames with extended delay on f0!
+        #expect(enc.emittedFrameCount == 3)
+        #expect(gifData.count > 64)
+
+        let src = try #require(CGImageSourceCreateWithData(gifData as CFData, nil))
+        #expect(CGImageSourceGetCount(src) == 3)
+        let firstDecoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(firstDecoded.width == 120)
+        #expect(firstDecoded.height == 75)
+    }
+
+    @Test("ImageEncoder.materializeCompactCrop detaches sub-70% crops into compact Display P3 buffers")
+    func materializeCompactCropDetachesSmallSubrectAndPreservesDisplayP3() throws {
+        let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let ctx = try #require(
+            CGContext(data: nil, width: 400, height: 300, bitsPerComponent: 8, bytesPerRow: 400 * 4, space: p3, bitmapInfo: bitmapInfo)
+        )
+        ctx.setFillColor(CGColor(colorSpace: p3, components: [0.12, 0.18, 0.28, 1.0])!)
+        ctx.fill(CGRect(x: 0, y: 0, width: 400, height: 300))
+        // CoreGraphics draw coordinates have origin at bottom-left; CGImage.cropping uses top-left pixel coordinates.
+        // Fill the entire right half brightly so top-left crop (240, 40, 60, 50) hits pure orange!
+        ctx.setFillColor(CGColor(colorSpace: p3, components: [0.95, 0.42, 0.15, 1.0])!)
+        ctx.fill(CGRect(x: 200, y: 0, width: 200, height: 300))
+        let full = try #require(ctx.makeImage())
+
+        let crop = ImageEncoder.materializeCompactCrop(full, rect: CGRect(x: 240, y: 40, width: 60, height: 50))
+        #expect(crop.width == 60 && crop.height == 50)
+        // Detached buffer has compact row stride (60 * 4 = 240) instead of aliasing parent's 1600-byte stride!
+        #expect(crop.bytesPerRow == 240)
+        #expect(crop.colorSpace?.name == CGColorSpace.displayP3)
+
+        let px = try pixelRGBA(of: crop, x: 30, y: 25)
+        #expect(px.0 > 200 && px.2 < 80)
+    }
+
+    @Test("ImageDiffEngine 64-bit SWAR path aligns shifted Display P3 frames and handles mixed canvas sizes")
+    func imageDiffEngineSWARSameSizeAndShiftedAlignment() throws {
+        let p3 = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+        func makeScene(width: Int, height: Int, shiftX: Int, shiftY: Int, extraBadge: Bool) throws -> CGImage {
+            let ctx = try #require(
+                CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: p3, bitmapInfo: bitmapInfo)
+            )
+            ctx.setFillColor(CGColor(colorSpace: p3, components: [0.10, 0.11, 0.14, 1.0])!)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            // High-contrast anchor frame so 1D cross-ribbon registration locks onto exact (+shiftX, +shiftY)
+            // Note: CGContext Y is bottom-up, whereas CGImage pixel Y is top-down (so +shiftY in pixel space is -shiftY in CGContext Y)
+            ctx.setFillColor(CGColor(colorSpace: p3, components: [0.90, 0.92, 0.96, 1.0])!)
+            ctx.fill(CGRect(x: 28 + shiftX, y: 24 - shiftY, width: 72, height: 48))
+            ctx.setFillColor(CGColor(colorSpace: p3, components: [0.22, 0.52, 0.96, 1.0])!)
+            ctx.fill(CGRect(x: 36 + shiftX, y: 48 - shiftY, width: 56, height: 14))
+            if extraBadge {
+                ctx.setFillColor(CGColor(colorSpace: p3, components: [0.95, 0.20, 0.30, 1.0])!)
+                ctx.fill(CGRect(x: 42 + shiftX, y: 30 - shiftY, width: 12, height: 10))
+            }
+            return try #require(ctx.makeImage())
+        }
+
+        let before = try makeScene(width: 140, height: 104, shiftX: 0, shiftY: 0, extraBadge: false)
+        let identical = try makeScene(width: 140, height: 104, shiftX: 0, shiftY: 0, extraBadge: false)
+        let sameDiff = try #require(ImageDiffEngine.computeDiff(before: before, after: identical, autoAlign: true))
+        #expect(sameDiff.changedPixelCount == 0)
+
+        let shiftedAfter = try makeScene(width: 140, height: 104, shiftX: 4, shiftY: -3, extraBadge: true)
+        let alignedDiff = try #require(ImageDiffEngine.computeDiff(before: before, after: shiftedAfter, autoAlign: true))
+        #expect(alignedDiff.alignmentDX == -4)
+        #expect(alignedDiff.alignmentDY == 3)
+        // Only the 12x10 = 120px extra badge differs inside the interior!
+        #expect(alignedDiff.changedPixelCount == 120)
+        #expect(alignedDiff.diffImage.colorSpace?.name == CGColorSpace.displayP3)
+
+        let largerAfter = try makeScene(width: 152, height: 112, shiftX: 0, shiftY: 0, extraBadge: true)
+        let mixedDiff = try #require(ImageDiffEngine.computeDiff(before: before, after: largerAfter, autoAlign: false))
+        #expect(mixedDiff.totalPixelCount == 152 * 112)
+        #expect(mixedDiff.changedPixelCount >= 120)
+    }
+
+    @Test("PIIRedactor UTF-8 bitmask prefilter detects all 8 PII categories with zero false positives on code/logs")
+    func piiRedactorBitmaskPrefilterCoversAllCategories() {
+        let rawTexts: [String] = [
+            "[INFO] 14:22:09 RenderEngine.draw(width: 1440, height: 900) -> ok = true",
+            "const borderRadius = 16; const cardPadding = 24;",
+            "OPENAI_Key = 'sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12'",
+            "aws_id: AKIAIOSFODNN7EXAMPLE",
+            "token eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            "dsn postgres://admin:SuperSecret99@db.internal:5432/prod",
+            "DB_PASS = 'Hunter2ProdSecret!'",
+            "Contact security@sahne.io for disclosure",
+            "IBAN TR330006100519786457841326",
+            "Card 4532 0151 1283 0366",
+            "Tel +90 532 444 11 22",
+        ]
+        let lines: [OCRLineBox] = rawTexts.enumerated().map { idx, text in
+            OCRLineBox(text: text, x: 0.05, y: Double(idx) * 0.08, w: 0.9, h: 0.05)
+        }
+
+        let benignOnly = PIIRedactor.detectSensitiveRegions(in: Array(lines.prefix(2)))
+        #expect(benignOnly.isEmpty)
+
+        let allMatches = PIIRedactor.detectSensitiveRegions(in: lines)
+        let foundCategories = Set(allMatches.map(\.category))
+        #expect(foundCategories.contains(.apiKey))
+        #expect(foundCategories.contains(.jwt))
+        #expect(foundCategories.contains(.credentialURL))
+        #expect(foundCategories.contains(.secretAssignment))
+        #expect(foundCategories.contains(.email))
+        #expect(foundCategories.contains(.iban))
+        #expect(foundCategories.contains(.creditCard))
+        #expect(foundCategories.contains(.phone))
+    }
+
+    @Test("PixelRuler 64-bit BGRA word-skipping raycaster resolves exact odd and even card boundaries")
+    func pixelRuler64BitBGRARaycastExactBoundaries() throws {
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let ctx = try #require(
+            CGContext(data: nil, width: 240, height: 180, bitsPerComponent: 8, bytesPerRow: 240 * 4, space: cs, bitmapInfo: bitmapInfo)
+        )
+        ctx.setFillColor(CGColor(red: 0.09, green: 0.10, blue: 0.13, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 180))
+        // Card in top-down pixel coordinates: x = 45..154 (width 110), y = 32..105 (height 74)
+        // In bottom-up CGContext coordinates (height 180): cgY = 180 - 32 - 74 = 74
+        ctx.setFillColor(CGColor(red: 0.92, green: 0.94, blue: 0.97, alpha: 1.0))
+        ctx.fill(CGRect(x: 45, y: 74, width: 110, height: 74))
+        let img = try #require(ctx.makeImage())
+
+        let sampler = FastPixelSampler(image: img)
+        let m = try #require(PixelRuler.measure(in: sampler, pixelX: 99, pixelY: 68, scaleFactor: 2.0))
+        #expect(m.leftX == 45)
+        #expect(m.rightX == 154)
+        #expect(m.topY == 32)
+        #expect(m.bottomY == 105)
+        #expect(m.widthPx == 110)
+        #expect(m.heightPx == 74)
+    }
 }
