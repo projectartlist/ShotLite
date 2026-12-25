@@ -7,13 +7,12 @@ import Vision
 /// Accepts either ShotLite's zero-zlib raw BGRA8888 frame (`"SLRW"` 16-byte header + pixels)
 /// or standard PNG/JPEG bytes on stdin, prints recognized UTF-8 text (or `--boxes` JSON) to stdout,
 /// and exits immediately so the OS reclaims 100% of Vision / CoreML / ANE memory from ShotLite.
-let outputBoxes = CommandLine.arguments.contains("--boxes")
-
-let inputData = FileHandle.standardInput.readDataToEndOfFile()
-guard !inputData.isEmpty else {
-    fputs("No image data received on stdin\n", stderr)
-    exit(2)
-}
+let args = CommandLine.arguments
+let outputBoxes = args.contains("--boxes")
+let fileArgPath: String? = {
+    guard let idx = args.firstIndex(of: "--file"), idx + 1 < args.count else { return nil }
+    return args[idx + 1]
+}()
 
 func decodeRawBGRAFrame(_ data: Data) -> CGImage? {
     let headerSize = 16
@@ -63,15 +62,50 @@ func decodeRawBGRAFrame(_ data: Data) -> CGImage? {
     )
 }
 
+func loadImageFromFile(_ path: String, maxPixelSize: Int = 2200) -> CGImage? {
+    let url = URL(fileURLWithPath: path)
+    guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+        return nil
+    }
+    if let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+       let pw = props[kCGImagePropertyPixelWidth] as? Int,
+       let ph = props[kCGImagePropertyPixelHeight] as? Int,
+       max(pw, ph) > maxPixelSize {
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) {
+            return thumb
+        }
+    }
+    return CGImageSourceCreateImageAtIndex(source, 0, [kCGImageSourceShouldCache: false] as CFDictionary)
+}
+
 let cgImage: CGImage
-if let raw = decodeRawBGRAFrame(inputData) {
-    cgImage = raw
-} else if let source = CGImageSourceCreateWithData(inputData as CFData, nil),
-          let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) {
-    cgImage = decoded
+if let filePath = fileArgPath {
+    guard let loaded = loadImageFromFile(filePath) else {
+        fputs("Failed to decode image file\n", stderr)
+        exit(3)
+    }
+    cgImage = loaded
 } else {
-    fputs("Failed to decode image\n", stderr)
-    exit(3)
+    let inputData = FileHandle.standardInput.readDataToEndOfFile()
+    guard !inputData.isEmpty else {
+        fputs("No image data received on stdin\n", stderr)
+        exit(2)
+    }
+    if let raw = decodeRawBGRAFrame(inputData) {
+        cgImage = raw
+    } else if let source = CGImageSourceCreateWithData(inputData as CFData, nil),
+              let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil) {
+        cgImage = decoded
+    } else {
+        fputs("Failed to decode image\n", stderr)
+        exit(3)
+    }
 }
 
 let request = VNRecognizeTextRequest()

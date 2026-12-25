@@ -47,10 +47,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMinimalMainMenu()
         setupStatusItem()
         registerHotKeys()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-            ScreenCapturer.prewarm()
+        MemoryStats.installMemoryPressureShield {
+            Task { @MainActor in
+                ScreenCapturer.invalidateDisplayCache()
+            }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
             MemoryStats.reclaimUnusedMemory()
         }
     }
@@ -452,12 +454,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func toggleMenuBarPopover() {
         guard let button = statusItem?.button else { return }
+        let wasOpen = popoverController.isOpen
         popoverController.toggle(
             relativeTo: button,
             activeHotKeys: hotKeyManager.activeCount,
             totalHotKeys: HotKeyManager.Action.allCases.count,
             callbacks: makePopoverCallbacks()
         )
+        if !wasOpen {
+            ScreenCapturer.prewarm()
+        }
     }
 
     private func openMenuBarPopover() {
@@ -468,6 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             totalHotKeys: HotKeyManager.Action.allCases.count,
             callbacks: makePopoverCallbacks()
         )
+        ScreenCapturer.prewarm()
     }
 
     private func setStatusButtonSymbol(_ name: String) {
@@ -1280,11 +1287,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     ) {
         Task { @MainActor [weak self] in
             let matches: [SensitiveMatch] = await Task.detached(priority: .utility) { () -> [SensitiveMatch] in
-                guard let img = RecentCapturesStore.loadCGImage(from: backingFileURL),
-                      img.width >= 60, img.height >= 20 else {
+                // Zero-pixel header check (< 2 KB metadata, 0 MB CGImage decode in main ShotLite process!)
+                guard let src = CGImageSourceCreateWithURL(
+                    backingFileURL as CFURL,
+                    [kCGImageSourceShouldCache: false] as CFDictionary
+                ),
+                let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+                let w = props[kCGImagePropertyPixelWidth] as? Int,
+                let h = props[kCGImagePropertyPixelHeight] as? Int,
+                w >= 60, h >= 20 else {
                     return []
                 }
-                guard let lines = try? await OCRRunner.recognizeBoxes(from: img),
+                guard let lines = try? await OCRRunner.recognizeBoxes(fromFileURL: backingFileURL),
                       !lines.isEmpty else {
                     return []
                 }
@@ -1489,6 +1503,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             previousFrontmostApp = nil
         }
         AnnotationRenderer.clearTransientCaches()
+        ScreenCapturer.scheduleIdleCacheEviction()
         MemoryStats.reclaimUnusedMemory()
     }
 

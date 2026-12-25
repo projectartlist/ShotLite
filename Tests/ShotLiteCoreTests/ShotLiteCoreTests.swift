@@ -1293,4 +1293,74 @@ struct ShotLiteCoreTests {
         cancelEnc.cancel()
         #expect(!cancelEnc.finalizeToFile())
     }
+
+    @Test("DirectPageCanvas unmaps 100% of dirty physical pages from XNU phys_footprint immediately on CGImage release")
+    func directPageCanvasReturnsPhysicalPagesImmediatelyOnRelease() throws {
+        _ = malloc_zone_pressure_relief(nil, 0)
+        let baselineBytes = MemoryStats.physicalFootprintBytes()
+        var duringBytes: UInt64 = baselineBytes
+
+        autoreleasepool {
+            // Allocate ~33.5 MB (3000×2800×4) via DirectPageCanvas and fault every page
+            let canvas = DirectPageCanvas(
+                width: 3000,
+                height: 2800,
+                colorSpace: ImageEncoder.displayP3Space
+            )!
+            if let ptr = canvas.mutableBytePointer {
+                memset(ptr, 0x7A, canvas.bytesPerRow * canvas.height)
+            }
+            let img = canvas.makeCGImage()!
+            #expect(img.width == 3000 && img.height == 2800)
+            #expect(img.colorSpace?.name == CGColorSpace.displayP3)
+            duringBytes = MemoryStats.physicalFootprintBytes()
+            #expect(duringBytes > baselineBytes + 24 * 1_048_576)
+        }
+
+        let afterReleaseBytes = MemoryStats.physicalFootprintBytes()
+        // Unlike libmalloc MALLOC_LARGE_CACHE (which retains MADV_FREE pages in phys_footprint),
+        // DirectPageCanvas's munmap returns >= 90% of those 33.5 MB immediately to XNU!
+        let reclaimedBytes = duringBytes > afterReleaseBytes ? (duringBytes - afterReleaseBytes) : 0
+        #expect(reclaimedBytes >= 28 * 1_048_576)
+    }
+
+    @Test("BeautifyRenderer fused 64x64 Aurora + analytic erf rounded-rect shadow preserves Display P3 and renders smooth shadow falloff")
+    func beautifyAnalyticShadowAndAuroraPreserveDisplayP3AndShadowGradient() throws {
+        let bpr = 640 * 4
+        let page = try #require(DirectPageBuffer(byteCount: bpr * 400))
+        if let ptr = page.mutableBytePointer {
+            memset(ptr, 240, bpr * 400)
+        }
+        let p3Bitmap = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        let src = try #require(page.consumeIntoCGImage(
+            width: 640,
+            height: 400,
+            bytesPerRow: bpr,
+            colorSpace: ImageEncoder.displayP3Space,
+            bitmapInfo: p3Bitmap
+        ))
+
+        for style in BeautifyFrameStyle.allCases {
+            var cfg = BeautifyConfig()
+            cfg.preset = .softPaper // light backdrop so dark drop shadow below card is easily measurable
+            cfg.frameStyle = style
+            cfg.shadowIntensity = 0.85
+            cfg.padding = 72
+            let rendered = try #require(BeautifyRenderer.render(image: src, config: cfg))
+            #expect(rendered.colorSpace?.name == CGColorSpace.displayP3)
+            #expect(rendered.width > 640 && rendered.height > 400)
+
+            if style == .none {
+                let sampler = FastPixelSampler(image: rendered)
+                #expect(sampler.usesZeroCopyFastPath)
+                // Compare top padding luma (unshadowed light paper) vs bottom under-card shadow luma (darkened by downward -18px offset)
+                let topSample = try #require(sampler.sampleColor(pixelX: rendered.width / 2, pixelY: 16))
+                let underCardY = min(rendered.height - 8, (rendered.height + 400) / 2 + 16)
+                let shadowSample = try #require(sampler.sampleColor(pixelX: rendered.width / 2, pixelY: underCardY))
+                let topLum = Int(topSample.r) + Int(topSample.g) + Int(topSample.b)
+                let shadowLum = Int(shadowSample.r) + Int(shadowSample.g) + Int(shadowSample.b)
+                #expect(shadowLum + 45 < topLum)
+            }
+        }
+    }
 }

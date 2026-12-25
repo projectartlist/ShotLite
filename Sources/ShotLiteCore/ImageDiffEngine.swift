@@ -207,10 +207,12 @@ public enum ImageDiffEngine {
                 let validTotal = max(1, (validMaxX - validMinX) * (validMaxY - validMinY))
 
                 let outRowBytes = w * 4
-                let outByteCount = outRowBytes * h
-                guard let cfOut = CFDataCreateMutable(kCFAllocatorDefault, outByteCount) else { return nil }
-                CFDataSetLength(cfOut, outByteCount)
-                guard let outBase = CFDataGetMutableBytePtr(cfOut) else { return nil }
+                let (outByteCount, outOverflow) = outRowBytes.multipliedReportingOverflow(by: h)
+                guard !outOverflow,
+                      let outPage = DirectPageBuffer(byteCount: outByteCount),
+                      let outBase = outPage.mutableBytePointer else {
+                    return nil
+                }
 
                 // Output in native macOS BGRA8888 when after is BGRA, otherwise RGBA8888
                 let outputIsBGRA: Bool
@@ -335,20 +337,16 @@ public enum ImageDiffEngine {
                     ? CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
                     : CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
 
-                guard let provider = CGDataProvider(data: cfOut),
-                      let diffImg = CGImage(
+                guard let diffImg = outPage.consumeIntoCGImage(
                           width: w,
                           height: h,
-                          bitsPerComponent: 8,
-                          bitsPerPixel: 32,
                           bytesPerRow: outRowBytes,
-                          space: cs,
+                          colorSpace: cs,
                           bitmapInfo: outBitmapInfo,
-                          provider: provider,
-                          decode: nil,
                           shouldInterpolate: true,
                           intent: .defaultIntent
                       ) else {
+                    outPage.unmap()
                     return nil
                 }
 
@@ -580,10 +578,12 @@ public enum ImageDiffEngine {
         colorSpace: CGColorSpace
     ) -> CGImage? {
         let rowBytes = w * 4
-        let totalBytes = rowBytes * h
-        guard let cfData = CFDataCreateMutable(kCFAllocatorDefault, totalBytes) else { return nil }
-        CFDataSetLength(cfData, totalBytes)
-        guard let dstBase = CFDataGetMutableBytePtr(cfData) else { return nil }
+        let (totalBytes, overflow) = rowBytes.multipliedReportingOverflow(by: h)
+        guard !overflow,
+              let outPage = DirectPageBuffer(byteCount: totalBytes),
+              let dstBase = outPage.mutableBytePointer else {
+            return nil
+        }
 
         let minY = max(0, dy)
         let maxY = min(h, h + dy)
@@ -636,17 +636,12 @@ public enum ImageDiffEngine {
             ? CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
             : CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
 
-        guard let provider = CGDataProvider(data: cfData) else { return nil }
-        return CGImage(
+        return outPage.consumeIntoCGImage(
             width: w,
             height: h,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
             bytesPerRow: rowBytes,
-            space: colorSpace,
+            colorSpace: colorSpace,
             bitmapInfo: bitmapInfo,
-            provider: provider,
-            decode: nil,
             shouldInterpolate: true,
             intent: .defaultIntent
         )
@@ -973,17 +968,25 @@ public enum ImageDiffEngine {
     }
 
     private static func makeRGBAImage(bytes: [UInt8], width: Int, height: Int, colorSpace: CGColorSpace = sRGBSpace) -> CGImage? {
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(
+        guard width > 0, height > 0 else { return nil }
+        let rowBytes = width * 4
+        let (totalBytes, overflow) = rowBytes.multipliedReportingOverflow(by: height)
+        guard !overflow, bytes.count >= totalBytes,
+              let page = DirectPageBuffer(byteCount: totalBytes),
+              let dst = page.mutableRawPointer else {
+            return nil
+        }
+        bytes.withUnsafeBytes { src in
+            if let base = src.baseAddress {
+                memcpy(dst, base, totalBytes)
+            }
+        }
+        return page.consumeIntoCGImage(
             width: width,
             height: height,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: width * 4,
-            space: colorSpace,
+            bytesPerRow: rowBytes,
+            colorSpace: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider,
-            decode: nil,
             shouldInterpolate: true,
             intent: .defaultIntent
         )

@@ -214,54 +214,40 @@ public enum ImageEncoder {
             let lastNeededOffset = (cropY + cropH - 1) * srcBPR + (cropX + cropW) * 4
             if CFDataGetLength(cfData) >= lastNeededOffset {
                 let dstBPR = cropW * 4
-                var tightData = Data(count: dstBPR * cropH)
-                tightData.withUnsafeMutableBytes { dstRaw in
-                    if let dstBase = dstRaw.baseAddress {
-                        let colByteOffset = cropX * 4
-                        for row in 0..<cropH {
-                            let srcRow = srcPtr.advanced(by: (cropY + row) * srcBPR + colByteOffset)
-                            memcpy(dstBase.advanced(by: row * dstBPR), srcRow, dstBPR)
-                        }
+                let totalBytes = dstBPR * cropH
+                if let pageBuf = DirectPageBuffer(byteCount: totalBytes),
+                   let dstBase = pageBuf.mutableRawPointer {
+                    let colByteOffset = cropX * 4
+                    for row in 0..<cropH {
+                        let srcRow = srcPtr.advanced(by: (cropY + row) * srcBPR + colByteOffset)
+                        memcpy(dstBase.advanced(by: row * dstBPR), srcRow, dstBPR)
                     }
-                }
-                if let provider = CGDataProvider(data: tightData as CFData),
-                   let compact = CGImage(
-                       width: cropW,
-                       height: cropH,
-                       bitsPerComponent: 8,
-                       bitsPerPixel: 32,
-                       bytesPerRow: dstBPR,
-                       space: preferredRGBColorSpace(for: fullImage),
-                       bitmapInfo: fullImage.bitmapInfo,
-                       provider: provider,
-                       decode: nil,
-                       shouldInterpolate: fullImage.shouldInterpolate,
-                       intent: fullImage.renderingIntent
-                   ) {
-                    return compact
+                    if let compact = pageBuf.consumeIntoCGImage(
+                        width: cropW,
+                        height: cropH,
+                        bytesPerRow: dstBPR,
+                        colorSpace: preferredRGBColorSpace(for: fullImage),
+                        bitmapInfo: fullImage.bitmapInfo,
+                        shouldInterpolate: fullImage.shouldInterpolate,
+                        intent: fullImage.renderingIntent
+                    ) {
+                        return compact
+                    }
                 }
             }
         }
 
-        // Fallback via CGContext for non-32-bit sources
+        // Fallback via DirectPageCanvas for non-32-bit sources (zero-copy CGImage + instant munmap)
         guard let sub = fullImage.cropping(to: clamped) else { return fullImage }
         let cs = preferredRGBColorSpace(for: fullImage)
-        let dstBPR = cropW * 4
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(
-            data: nil,
-            width: cropW,
-            height: cropH,
-            bitsPerComponent: 8,
-            bytesPerRow: dstBPR,
-            space: cs,
-            bitmapInfo: bitmapInfo
-        ) else {
+        guard let canvas = DirectPageCanvas(width: cropW, height: cropH, colorSpace: cs, bitmapInfo: bitmapInfo),
+              let ctx = canvas.context else {
             return sub
         }
         ctx.interpolationQuality = .none
         ctx.draw(sub, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
-        return ctx.makeImage() ?? sub
+        return canvas.makeCGImage() ?? sub
     }
 
     /// Encodes a `CGImage` directly via `CGImageDestination` inside an `autoreleasepool`
@@ -313,6 +299,13 @@ public enum ImageEncoder {
         let dstH = max(1, Int((Double(srcH) * scale).rounded()))
         let cs = preferredRGBColorSpace(for: image)
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        if dstW * dstH * 4 >= DirectPageBuffer.kernelPageSize,
+           let canvas = DirectPageCanvas(width: dstW, height: dstH, colorSpace: cs, bitmapInfo: bitmapInfo),
+           let ctx = canvas.context {
+            ctx.interpolationQuality = interpolation
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: dstW, height: dstH))
+            return canvas.makeCGImage()
+        }
         guard let ctx = CGContext(
             data: nil,
             width: dstW,
@@ -349,34 +342,39 @@ public enum ImageEncoder {
         }
 
         let bytesPerRow = dstW * 4
-        let pixelByteCount = bytesPerRow * dstH
+        let (pixelByteCount, over1) = bytesPerRow.multipliedReportingOverflow(by: dstH)
         let headerSize = 16
-        var data = Data(count: headerSize + pixelByteCount)
-
-        let rendered: Bool = data.withUnsafeMutableBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return false }
-            var header = (
-                rawFrameMagic.littleEndian,
-                UInt32(dstW).littleEndian,
-                UInt32(dstH).littleEndian,
-                UInt32(bytesPerRow).littleEndian
-            )
-            withUnsafeBytes(of: &header) { hdrBytes in
-                base.copyMemory(from: hdrBytes.baseAddress!, byteCount: headerSize)
-            }
-
-            let pixelPtr = base.advanced(by: headerSize)
-            return renderBGRA(
-                image: image,
-                intoPointer: pixelPtr,
-                dstWidth: dstW,
-                dstHeight: dstH,
-                dstBytesPerRow: bytesPerRow,
-                highQualityLanczos: true
-            )
+        let (totalBytes, over2) = pixelByteCount.addingReportingOverflow(headerSize)
+        guard !over1, !over2,
+              let pageBuf = DirectPageBuffer(byteCount: totalBytes),
+              let base = pageBuf.mutableRawPointer else {
+            return nil
         }
 
-        return rendered ? data : nil
+        var header = (
+            rawFrameMagic.littleEndian,
+            UInt32(dstW).littleEndian,
+            UInt32(dstH).littleEndian,
+            UInt32(bytesPerRow).littleEndian
+        )
+        withUnsafeBytes(of: &header) { hdrBytes in
+            base.copyMemory(from: hdrBytes.baseAddress!, byteCount: headerSize)
+        }
+
+        let pixelPtr = base.advanced(by: headerSize)
+        let rendered = renderBGRA(
+            image: image,
+            intoPointer: pixelPtr,
+            dstWidth: dstW,
+            dstHeight: dstH,
+            dstBytesPerRow: bytesPerRow,
+            highQualityLanczos: true
+        )
+        guard rendered else {
+            pageBuf.unmap()
+            return nil
+        }
+        return pageBuf.consumeIntoData(validByteCount: totalBytes)
     }
 
     /// Decodes a `"SLRW"` raw BGRA8888 frame produced by `encodeRawBGRA(_:maxDimension:)`.

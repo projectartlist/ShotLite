@@ -129,16 +129,13 @@ public enum AnnotationRenderer {
         let rowBytes = w * 4
         let totalBytes = rowBytes * h
 
-        guard let cfA = CFDataCreateMutable(kCFAllocatorDefault, totalBytes),
-              let cfB = CFDataCreateMutable(kCFAllocatorDefault, totalBytes) else {
+        guard let pageA = DirectPageBuffer(byteCount: totalBytes),
+              let pageB = DirectPageBuffer(byteCount: totalBytes),
+              let ptrA = pageA.mutableBytePointer,
+              let ptrB = pageB.mutableBytePointer else {
             return nil
         }
-        CFDataSetLength(cfA, totalBytes)
-        CFDataSetLength(cfB, totalBytes)
-        guard let ptrA = CFDataGetMutableBytePtr(cfA),
-              let ptrB = CFDataGetMutableBytePtr(cfB) else {
-            return nil
-        }
+        defer { pageA.unmap() }
 
         // Fast zero-copy direct vImage downsample from sourceImage BGRA8888 slice (with CGContext fallback)
         var didDirectScale = false
@@ -203,17 +200,12 @@ public enum AnnotationRenderer {
         _ = vImageBoxConvolve_ARGB8888(&bufB, &bufA, scratch, 0, 0, kh, kw, nil, convFlags)
         _ = vImageBoxConvolve_ARGB8888(&bufA, &bufB, scratch, 0, 0, kh, kw, nil, convFlags)
 
-        guard let provider = CGDataProvider(data: cfB) else { return nil }
-        return CGImage(
+        return pageB.consumeIntoCGImage(
             width: w,
             height: h,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
             bytesPerRow: rowBytes,
-            space: colorSpace,
+            colorSpace: colorSpace,
             bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
-            provider: provider,
-            decode: nil,
             shouldInterpolate: true,
             intent: .defaultIntent
         )
@@ -627,25 +619,10 @@ public enum AnnotationRenderer {
             let preferredSpace = ImageEncoder.preferredRGBColorSpace(for: sourceImage)
             let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-            let ctx = CGContext(
-                data: nil,
-                width: outW,
-                height: outH,
-                bitsPerComponent: 8,
-                bytesPerRow: outW * 4,
-                space: preferredSpace,
-                bitmapInfo: bitmapInfo
-            ) ?? CGContext(
-                data: nil,
-                width: outW,
-                height: outH,
-                bitsPerComponent: 8,
-                bytesPerRow: outW * 4,
-                space: sRGBSpace,
-                bitmapInfo: bitmapInfo
-            )
+            let canvas = DirectPageCanvas(width: outW, height: outH, colorSpace: preferredSpace, bitmapInfo: bitmapInfo)
+                ?? DirectPageCanvas(width: outW, height: outH, colorSpace: sRGBSpace, bitmapInfo: bitmapInfo)
 
-            guard let ctx else {
+            guard let canvas, let ctx = canvas.context else {
                 return croppedBase
             }
 
@@ -667,7 +644,7 @@ public enum AnnotationRenderer {
                 viewSize: viewSize
             )
 
-            return ctx.makeImage()
+            return canvas.makeCGImage() ?? croppedBase
         }
     }
 }

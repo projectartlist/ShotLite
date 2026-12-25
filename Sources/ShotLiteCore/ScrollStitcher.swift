@@ -142,15 +142,12 @@ public final class ScrollStitcher {
         let colorSpace = ImageEncoder.preferredRGBColorSpace(for: tailFrame)
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
 
-        guard let ctx = CGContext(
-            data: nil,
+        guard let canvas = DirectPageCanvas(
             width: widthPx,
             height: finalHeight,
-            bitsPerComponent: 8,
-            bytesPerRow: widthPx * 4,
-            space: colorSpace,
+            colorSpace: colorSpace,
             bitmapInfo: bitmapInfo
-        ) else {
+        ), let ctx = canvas.context else {
             return nil
         }
 
@@ -171,7 +168,7 @@ public final class ScrollStitcher {
             currentTopY += drawH
         }
 
-        return ctx.makeImage()
+        return canvas.makeCGImage()
     }
 
     public func reset() {

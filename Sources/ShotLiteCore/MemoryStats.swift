@@ -5,6 +5,29 @@ public enum MemoryStats {
     private static let reclaimQueue = DispatchQueue(label: "com.shotlite.memory.reclaim", qos: .utility)
     private static let reclaimLock = NSLock()
     private nonisolated(unsafe) static var pendingWaves: [DispatchWorkItem] = []
+    private nonisolated(unsafe) static var pressureSource: DispatchSourceMemoryPressure?
+
+    /// Installs an OS kernel memory-pressure listener (`DISPATCH_MEMORYPRESSURE_WARN` / `.CRITICAL`)
+    /// so ShotLite proactively sheds transient caches and returns unused malloc zones to XNU.
+    public static func installMemoryPressureShield(onPressure: (@Sendable () -> Void)? = nil) {
+        reclaimLock.lock()
+        guard pressureSource == nil else {
+            reclaimLock.unlock()
+            return
+        }
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: reclaimQueue
+        )
+        source.setEventHandler {
+            onPressure?()
+            AnnotationRenderer.clearTransientCaches()
+            _ = malloc_zone_pressure_relief(nil, 0)
+        }
+        pressureSource = source
+        reclaimLock.unlock()
+        source.resume()
+    }
 
     /// Returns the process's real physical memory footprint (`phys_footprint`, matching Activity Monitor) in bytes.
     public static func physicalFootprintBytes() -> UInt64 {

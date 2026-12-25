@@ -31,11 +31,28 @@ enum ScreenCapturer {
     @MainActor private static var cachedDisplaysByID: [CGDirectDisplayID: SCDisplay]?
     @MainActor private static var cachedExcludedApps: [SCRunningApplication] = []
     @MainActor private static var didInstallScreenObserver = false
+    @MainActor private static var cacheEvictionWork: DispatchWorkItem?
 
     @MainActor
     static func invalidateDisplayCache() {
+        cacheEvictionWork?.cancel()
+        cacheEvictionWork = nil
         cachedDisplaysByID = nil
         cachedExcludedApps.removeAll(keepingCapacity: false)
+    }
+
+    /// Automatically sheds cached `SCDisplay` / `SCRunningApplication` XPC wrappers after 20s of inactivity
+    /// so long-running idle RAM settles back to bedrock.
+    @MainActor
+    static func scheduleIdleCacheEviction(afterSeconds delay: TimeInterval = 20.0) {
+        cacheEvictionWork?.cancel()
+        let work = DispatchWorkItem { @MainActor in
+            cacheEvictionWork = nil
+            invalidateDisplayCache()
+            MemoryStats.reclaimUnusedMemory()
+        }
+        cacheEvictionWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     /// Pre-warms `SCShareableContent` display descriptors when Screen Recording permission is already granted,
@@ -93,6 +110,7 @@ enum ScreenCapturer {
         let byID = Dictionary(uniqueKeysWithValues: content.displays.map { ($0.displayID, $0) })
         cachedDisplaysByID = byID
         cachedExcludedApps = excluded
+        scheduleIdleCacheEviction()
         return (byID, excluded, false)
     }
 

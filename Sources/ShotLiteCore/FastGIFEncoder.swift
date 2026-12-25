@@ -22,7 +22,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
     private static let transparentIndex: UInt8 = 255
     private static let wuSide = 33
     private static let wuTotal = 33 * 33 * 33 // 35,937
-    private static let ringSlotCount = 4
+    private static let ringSlotCount = 3
 
     // Spatially-locked 4×4 Bayer thresholds centered in [-4, +3] RGB micro-dither.
     private static let bayer4x4: [Int] = [
@@ -198,41 +198,59 @@ public final class FastGIFEncoder: @unchecked Sendable {
         MetalGIFAccelerator.shared != nil
     }
 
-    // MARK: - Zero-Copy Unified-Memory Buffer (MTLStorageModeShared + Heap Fallback)
+    // MARK: - Zero-Copy Direct-Page Unified-Memory Buffer (`mmap` + `MTLBuffer(bytesNoCopy:)` + instant `munmap`)
 
     private final class FrameBuffer: @unchecked Sendable {
         let byteCount: Int
+        private var pageBuffer: DirectPageBuffer?
         private(set) var mtlBuffer: MTLBuffer?
         private(set) var rawPtr: UnsafeMutablePointer<UInt8>?
-        private var ownsHeapAllocation: Bool
+        private var ownsHeapFallback: Bool
 
         init(byteCount: Int, device: MTLDevice?) {
             let alignedCount = max(64, (byteCount + 63) & ~63)
             self.byteCount = byteCount
-            if let device, let buf = device.makeBuffer(length: alignedCount, options: .storageModeShared) {
+
+            if let direct = DirectPageBuffer(byteCount: alignedCount),
+               let ptr = direct.mutableBytePointer {
+                self.pageBuffer = direct
+                self.rawPtr = ptr
+                self.ownsHeapFallback = false
+                if let device {
+                    self.mtlBuffer = direct.makeZeroCopyMetalBuffer(device: device)
+                } else {
+                    self.mtlBuffer = nil
+                }
+            } else if let device, let buf = device.makeBuffer(length: alignedCount, options: .storageModeShared) {
                 let ptr = buf.contents().assumingMemoryBound(to: UInt8.self)
                 memset(ptr, 0, alignedCount)
+                self.pageBuffer = nil
                 self.mtlBuffer = buf
                 self.rawPtr = ptr
-                self.ownsHeapAllocation = false
+                self.ownsHeapFallback = false
             } else {
                 let allocated = UnsafeMutableRawPointer.allocate(byteCount: alignedCount, alignment: 64)
                 allocated.initializeMemory(as: UInt8.self, repeating: 0, count: alignedCount)
+                self.pageBuffer = nil
                 self.mtlBuffer = nil
                 self.rawPtr = allocated.assumingMemoryBound(to: UInt8.self)
-                self.ownsHeapAllocation = true
+                self.ownsHeapFallback = true
             }
         }
 
         func releaseStorage() {
-            if ownsHeapAllocation {
-                if let ptr = rawPtr {
-                    UnsafeMutableRawPointer(ptr).deallocate()
+            if let mb = mtlBuffer {
+                if pageBuffer == nil {
+                    mb.setPurgeableState(.empty)
                 }
-                ownsHeapAllocation = false
-            } else {
-                mtlBuffer?.setPurgeableState(.empty)
                 mtlBuffer = nil
+            }
+            if let direct = pageBuffer {
+                pageBuffer = nil
+                direct.unmap()
+            } else if ownsHeapFallback, let ptr = rawPtr {
+                UnsafeMutableRawPointer(ptr).deallocate()
+                ownsHeapFallback = false
             }
             rawPtr = nil
         }
@@ -842,7 +860,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
     public init(
         outputURL: URL? = nil,
         maxDimension: Int = 840,
-        metalPixelThreshold: Int = 65_536
+        metalPixelThreshold: Int = 921_600
     ) throws {
         self.maxDimension = maxDimension
         self.metalPixelThreshold = max(1, metalPixelThreshold)

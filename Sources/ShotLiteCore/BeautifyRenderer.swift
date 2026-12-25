@@ -185,39 +185,19 @@ public struct BeautifyConfig: Equatable, Sendable, Codable {
 public enum BeautifyRenderer {
     private static let sRGBSpace: CGColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
 
-    /// Static normalized 128×128 deterministic monochrome noise tile generated once per process
-    /// (zero 16K-iteration loop or 64 KB allocation per preview frame; strength controlled via `ctx.setAlpha`).
-    private static let cachedGrainTile: CGImage? = {
-        let size = 128
-        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+    /// Static 128×128 deterministic zero-mean signed noise LUT (`16 KB`, values in `[-48, +48]`)
+    /// evaluated inline during fused backdrop + shadow scanline synthesis (zero 64 KB `CGImage` tile pass).
+    private static let cachedGrainDeltas: [Int8] = {
+        let count = 128 * 128
+        var deltas = [Int8](repeating: 0, count: count)
         var state: UInt64 = 0x5EED_C0DE_1400_5417
-        let spread = 48.0
-
-        for i in 0..<(size * size) {
+        for i in 0..<count {
             state = state &* 6364136223846793005 &+ 1442695040888963407
-            let rand = Double((state >> 33) & 0xFF) / 255.0 - 0.5
-            let v = UInt8(max(0, min(255, Int((128.0 + rand * spread * 2.0).rounded()))))
-            let idx = i * 4
-            bytes[idx] = v
-            bytes[idx + 1] = v
-            bytes[idx + 2] = v
-            bytes[idx + 3] = 255
+            let centered = Int((state >> 33) & 0xFF) - 128 // [-128, +127]
+            let scaled = max(-48, min(48, (centered * 48) / 128))
+            deltas[i] = Int8(scaled)
         }
-
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bitsPerPixel: 32,
-            bytesPerRow: size * 4,
-            space: sRGBSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
-            provider: provider,
-            decode: nil,
-            shouldInterpolate: false,
-            intent: .defaultIntent
-        )
+        return deltas
     }()
 
     /// Extracts a harmonious adaptive palette from the image's edge pixels so the backdrop feels custom-tailored.
@@ -351,15 +331,13 @@ public enum BeautifyRenderer {
             let unit = baseScale * previewScale
 
             let cs = ImageEncoder.preferredRGBColorSpace(for: source)
-            guard let ctx = CGContext(
-                data: nil,
+            let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+            guard let canvas = DirectPageCanvas(
                 width: outW,
                 height: outH,
-                bitsPerComponent: 8,
-                bytesPerRow: outW * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-            ) else {
+                colorSpace: cs,
+                bitmapInfo: bitmapInfo
+            ), let ctx = canvas.context, let canvasBytes = canvas.mutableBytePointer else {
                 return nil
             }
 
@@ -377,23 +355,7 @@ public enum BeautifyRenderer {
                 palette = config.preset.staticPalette
             }
 
-            // 1. Rich Multi-Orb Aurora Mesh Backdrop
-            drawMeshBackdrop(in: ctx, rect: canvasRect, palette: palette, colorSpace: cs)
-
-            // 2. Subtle organic film grain + anti-banding micro-dither from cached tile
-            // (Even at 0% grain slider, a 1.6% overlay micro-dither breaks 8-bit dark mesh Mach bands imperceptibly)
-            if let grainTile = cachedGrainTile {
-                let grainAlpha = config.grainAmount > 0.01
-                    ? min(0.42, config.grainAmount * 0.62)
-                    : 0.016
-                ctx.saveGState()
-                ctx.setAlpha(grainAlpha)
-                ctx.setBlendMode(.overlay)
-                ctx.draw(grainTile, in: CGRect(x: 0, y: 0, width: 128, height: 128), byTiling: true)
-                ctx.restoreGState()
-            }
-
-            // 3. Layout framed screenshot centered inside canvas
+            // Layout framed screenshot centered inside canvas
             let drawImgW = srcW * previewScale
             let drawImgH = srcH * previewScale
             let titleBarH: CGFloat = (config.frameStyle == .macOSWindow) ? (30.0 * unit) : 0
@@ -410,34 +372,23 @@ public enum BeautifyRenderer {
             let outerRadius = min(config.cornerRadius * unit, min(cardRect.width, cardRect.height) * 0.25)
             let outerPath = CGPath(roundedRect: cardRect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
 
-            // 4. Dual-Layer Studio Elevation Shadow (wide soft ambient + crisp key shadow)
-            if config.shadowIntensity > 0.01 {
-                let s = max(0, min(1, config.shadowIntensity))
-
-                // Wide ambient drop shadow
-                ctx.saveGState()
-                ctx.setShadow(
-                    offset: CGSize(width: 0, height: -18 * unit * s),
-                    blur: 42 * unit * s,
-                    color: CGColor(srgbRed: 0.01, green: 0.02, blue: 0.06, alpha: 0.46 * s)
-                )
-                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.85))
-                ctx.addPath(outerPath)
-                ctx.fillPath()
-                ctx.restoreGState()
-
-                // Tight contact key shadow
-                ctx.saveGState()
-                ctx.setShadow(
-                    offset: CGSize(width: 0, height: -5 * unit * s),
-                    blur: 14 * unit * s,
-                    color: CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.36 * s)
-                )
-                ctx.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.85))
-                ctx.addPath(outerPath)
-                ctx.fillPath()
-                ctx.restoreGState()
-            }
+            // 1–4. Fused Single-Pass Synthesis:
+            //   - Band-limited 64×64 Display-P3 Aurora Mesh bilinearly interpolated to full Retina
+            //   - Organic midtone-weighted film grain + 1.6% anti-banding micro-dither
+            //   - Closed-form analytic dual Gaussian rounded-rect drop shadows (`0 KB` offscreen shadow buffers!)
+            synthesizeBackdropGrainAndShadows(
+                dstBase: canvasBytes,
+                dstBytesPerRow: canvas.bytesPerRow,
+                outW: outW,
+                outH: outH,
+                palette: palette,
+                colorSpace: cs,
+                grainAmount: config.grainAmount,
+                shadowIntensity: config.shadowIntensity,
+                cardRect: cardRect,
+                cornerRadius: outerRadius,
+                unit: unit
+            )
 
             // 5. Render Frame Style + Clipped Screenshot
             switch config.frameStyle {
@@ -567,7 +518,265 @@ public enum BeautifyRenderer {
                 ctx.restoreGState()
             }
 
-            return ctx.makeImage()
+            return canvas.makeCGImage()
+        }
+    }
+
+    // MARK: - Fused Multi-Scale Aurora + Film Grain + Analytic Closed-Form SDF Gaussian Shadow
+
+    /// Branchless Abramowitz & Stegun 7.1.27 rational `erf(x)` approximation (`0` `exp()` calls, max error `< 5e-4`).
+    @inline(__always)
+    private static func fastErf(_ x: Float) -> Float {
+        let a = abs(x)
+        if a >= 3.6 { return x >= 0 ? 1.0 : -1.0 }
+        let t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)))
+        let t2 = t * t
+        let val = 1.0 - (1.0 / (t2 * t2))
+        return x >= 0 ? val : -val
+    }
+
+    /// Evaluates the exact 2D rounded-box signed distance and Gaussian `erfc` shadow falloff with `0` `sqrt` calls
+    /// outside the 4 small outer corner quadrants and `0 KB` offscreen buffers.
+    @inline(__always)
+    private static func roundedRectGaussianShadowAlpha(
+        dx: Float,
+        dy: Float,
+        innerHX: Float,
+        innerHY: Float,
+        radius: Float,
+        invSqrt2Sigma: Float,
+        maxAlpha: Float
+    ) -> Float {
+        let qx = dx - innerHX
+        let qy = dy - innerHY
+        let sdf: Float
+        if qx > 0 && qy > 0 {
+            sdf = sqrtf(qx * qx + qy * qy) - radius
+        } else {
+            sdf = max(qx, qy) - radius
+        }
+        let z = sdf * invSqrt2Sigma
+        if z >= 3.5 { return 0 }
+        if z <= -3.5 { return maxAlpha }
+        return maxAlpha * 0.5 * (1.0 - fastErf(z))
+    }
+
+    private static func synthesizeBackdropGrainAndShadows(
+        dstBase: UnsafeMutablePointer<UInt8>,
+        dstBytesPerRow: Int,
+        outW: Int,
+        outH: Int,
+        palette: BeautifyPreset.Palette,
+        colorSpace: CGColorSpace,
+        grainAmount: CGFloat,
+        shadowIntensity: CGFloat,
+        cardRect: CGRect,
+        cornerRadius: CGFloat,
+        unit: CGFloat
+    ) {
+        // Sample the low-frequency Aurora mesh into a 64×64 Display-P3/sRGB LUT (4,096 px vs 7,000,000 px!)
+        let gridW = 64
+        let gridH = 64
+        var auroraGrid = [UInt8](repeating: 0, count: gridW * gridH * 4)
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        auroraGrid.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress,
+                  let lowCtx = CGContext(
+                      data: base,
+                      width: gridW,
+                      height: gridH,
+                      bitsPerComponent: 8,
+                      bytesPerRow: gridW * 4,
+                      space: colorSpace,
+                      bitmapInfo: bitmapInfo
+                  ) else {
+                return
+            }
+            drawMeshBackdrop(
+                in: lowCtx,
+                rect: CGRect(x: 0, y: 0, width: gridW, height: gridH),
+                palette: palette,
+                colorSpace: colorSpace
+            )
+        }
+
+        // Precompute fixed-point horizontal grid indices & weights (Q8: 0..256)
+        var xIdx0 = [Int](repeating: 0, count: outW)
+        var xIdx1 = [Int](repeating: 0, count: outW)
+        var xFrac = [Int](repeating: 0, count: outW)
+        let xScale = outW > 1 ? Float(gridW - 1) / Float(outW - 1) : 0
+        for x in 0..<outW {
+            let gx = Float(x) * xScale
+            let i0 = min(gridW - 1, Int(gx))
+            let i1 = min(gridW - 1, i0 + 1)
+            xIdx0[x] = i0 * 4
+            xIdx1[x] = i1 * 4
+            xFrac[x] = Int(((gx - Float(i0)) * 256.0).rounded())
+        }
+        let yScale = outH > 1 ? Float(gridH - 1) / Float(outH - 1) : 0
+
+        let grainAlpha = grainAmount > 0.01
+            ? Float(min(0.42, grainAmount * 0.62))
+            : Float(0.016)
+        // Q8 grain strength; even at 0% grain slider, a 1.6% micro-dither eliminates 8-bit dark gradient Mach bands
+        let grainStrengthQ8 = max(5, Int((grainAlpha * 340.0).rounded()))
+
+        let s = Float(max(0, min(1, shadowIntensity)))
+        let hasShadow = s > 0.01
+        let cx = Float(cardRect.midX)
+        let cyCG = Float(cardRect.midY)
+        let hx = Float(cardRect.width * 0.5)
+        let hy = Float(cardRect.height * 0.5)
+        let r = Float(max(0, min(cornerRadius, min(cardRect.width, cardRect.height) * 0.5)))
+        let innerHX = max(0, hx - r)
+        let innerHY = max(0, hy - r)
+
+        // Shadow 1: wide ambient drop shadow (offset -18*unit*s, blur 42*unit*s, tint rgb(3, 5, 15))
+        let cy1 = cyCG - Float(18.0 * unit) * s
+        let sigma1 = max(0.5, Float(42.0 * unit) * s * 0.5)
+        let invS1: Float = 0.70710678 / sigma1
+        let reach1 = 3.5 * sigma1
+        let atten1 = min(1.0, fastErf(hx * invS1)) * min(1.0, fastErf(hy * invS1))
+        let maxA1: Float = 0.42 * s * atten1
+
+        // Shadow 2: tight contact key shadow (offset -5*unit*s, blur 14*unit*s, pure black)
+        let cy2 = cyCG - Float(5.0 * unit) * s
+        let sigma2 = max(0.5, Float(14.0 * unit) * s * 0.5)
+        let invS2: Float = 0.70710678 / sigma2
+        let reach2 = 3.5 * sigma2
+        let atten2 = min(1.0, fastErf(hx * invS2)) * min(1.0, fastErf(hy * invS2))
+        let maxA2: Float = 0.33 * s * atten2
+
+        let maxReachX = max(reach1, reach2)
+
+        struct ScanlineContext: @unchecked Sendable {
+            let gPtr: UnsafePointer<UInt8>
+            let nPtr: UnsafePointer<Int8>
+            let pX0: UnsafePointer<Int>
+            let pX1: UnsafePointer<Int>
+            let pXF: UnsafePointer<Int>
+            let dstPtr: UnsafeMutablePointer<UInt8>
+        }
+
+        auroraGrid.withUnsafeBufferPointer { gridBuf in
+            cachedGrainDeltas.withUnsafeBufferPointer { grainBuf in
+                xIdx0.withUnsafeBufferPointer { x0Buf in
+                    xIdx1.withUnsafeBufferPointer { x1Buf in
+                        xFrac.withUnsafeBufferPointer { xfBuf in
+                            let sc = ScanlineContext(
+                                gPtr: gridBuf.baseAddress!,
+                                nPtr: grainBuf.baseAddress!,
+                                pX0: x0Buf.baseAddress!,
+                                pX1: x1Buf.baseAddress!,
+                                pXF: xfBuf.baseAddress!,
+                                dstPtr: dstBase
+                            )
+
+                            let renderRowRange: @Sendable (Int, Int) -> Void = { yStart, yEnd in
+                                for y in yStart..<yEnd {
+                                    let gy = Float(y) * yScale
+                                    let gy0 = min(gridH - 1, Int(gy))
+                                    let gy1 = min(gridH - 1, gy0 + 1)
+                                    let fy = Int(((gy - Float(gy0)) * 256.0).rounded())
+                                    let invFY = 256 - fy
+
+                                    let row0 = sc.gPtr.advanced(by: gy0 * gridW * 4)
+                                    let row1 = sc.gPtr.advanced(by: gy1 * gridW * 4)
+                                    let noiseRow = sc.nPtr.advanced(by: (y & 127) << 7)
+                                    let outRow = sc.dstPtr.advanced(by: y * dstBytesPerRow)
+
+                                    // CGBitmapContext row 0 is top of image (`py_cg = outH - 1 - y + 0.5`)
+                                    let pyCG = Float(outH - 1 - y) + 0.5
+                                    let dy1 = abs(pyCG - cy1)
+                                    let dy2 = abs(pyCG - cy2)
+                                    let rowHasS1 = hasShadow && (dy1 < hy + reach1)
+                                    let rowHasS2 = hasShadow && (dy2 < hy + reach2)
+                                    let rowHasAnyShadow = rowHasS1 || rowHasS2
+
+                                    for x in 0..<outW {
+                                        let o0 = sc.pX0[x]
+                                        let o1 = sc.pX1[x]
+                                        let fx = sc.pXF[x]
+                                        let invFX = 256 - fx
+
+                                        let topB = Int(row0[o0]) * invFX + Int(row0[o1]) * fx
+                                        let botB = Int(row1[o0]) * invFX + Int(row1[o1]) * fx
+                                        var b = (topB * invFY + botB * fy + 32_768) >> 16
+
+                                        let topG = Int(row0[o0 + 1]) * invFX + Int(row0[o1 + 1]) * fx
+                                        let botG = Int(row1[o0 + 1]) * invFX + Int(row1[o1 + 1]) * fx
+                                        var g = (topG * invFY + botG * fy + 32_768) >> 16
+
+                                        let topR = Int(row0[o0 + 2]) * invFX + Int(row0[o1 + 2]) * fx
+                                        let botR = Int(row1[o0 + 2]) * invFX + Int(row1[o1 + 2]) * fx
+                                        var rCh = (topR * invFY + botR * fy + 32_768) >> 16
+
+                                        // Organic film grain + anti-banding micro-dither
+                                        let n = Int(noiseRow[x & 127])
+                                        let d = (n * grainStrengthQ8 + 128) >> 8
+                                        b = max(0, min(255, b + d))
+                                        g = max(0, min(255, g + d))
+                                        rCh = max(0, min(255, rCh + d))
+
+                                        if rowHasAnyShadow {
+                                            let dx = abs(Float(x) + 0.5 - cx)
+                                            if dx < hx + maxReachX {
+                                                if rowHasS1 && dx < hx + reach1 {
+                                                    let a1 = roundedRectGaussianShadowAlpha(
+                                                        dx: dx, dy: dy1,
+                                                        innerHX: innerHX, innerHY: innerHY, radius: r,
+                                                        invSqrt2Sigma: invS1, maxAlpha: maxA1
+                                                    )
+                                                    if a1 > 0.001 {
+                                                        let aQ = Int((a1 * 256.0).rounded())
+                                                        let invAQ = 256 - aQ
+                                                        b = (b * invAQ + 15 * aQ + 128) >> 8
+                                                        g = (g * invAQ + 5 * aQ + 128) >> 8
+                                                        rCh = (rCh * invAQ + 3 * aQ + 128) >> 8
+                                                    }
+                                                }
+                                                if rowHasS2 && dx < hx + reach2 {
+                                                    let a2 = roundedRectGaussianShadowAlpha(
+                                                        dx: dx, dy: dy2,
+                                                        innerHX: innerHX, innerHY: innerHY, radius: r,
+                                                        invSqrt2Sigma: invS2, maxAlpha: maxA2
+                                                    )
+                                                    if a2 > 0.001 {
+                                                        let invAQ = 256 - Int((a2 * 256.0).rounded())
+                                                        b = (b * invAQ + 128) >> 8
+                                                        g = (g * invAQ + 128) >> 8
+                                                        rCh = (rCh * invAQ + 128) >> 8
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        let px = outRow.advanced(by: x * 4)
+                                        px[0] = UInt8(truncatingIfNeeded: b)
+                                        px[1] = UInt8(truncatingIfNeeded: g)
+                                        px[2] = UInt8(truncatingIfNeeded: rCh)
+                                        px[3] = 255
+                                    }
+                                }
+                            }
+
+                            if outW * outH >= 180_000 && outH >= 32 {
+                                let chunks = min(8, max(2, outH / 64))
+                                let rowsPerChunk = (outH + chunks - 1) / chunks
+                                DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
+                                    let y0 = chunk * rowsPerChunk
+                                    let y1 = min(outH, y0 + rowsPerChunk)
+                                    if y0 < y1 {
+                                        renderRowRange(y0, y1)
+                                    }
+                                }
+                            } else {
+                                renderRowRange(0, outH)
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

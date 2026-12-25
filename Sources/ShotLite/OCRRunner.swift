@@ -33,6 +33,41 @@ enum OCRRunner {
         return try JSONDecoder().decode([OCRLineBox].self, from: outData)
     }
 
+    /// Zero-RAM main-process OCR path: passes an on-disk PNG/JPEG URL directly to `ShotLiteOCR --boxes --file`
+    /// so `ShotLite` allocates `0 KB` of decoded `CGImage` or BGRA pipe buffers during Secret Shield background scans.
+    static func recognizeBoxes(fromFileURL fileURL: URL) async throws -> [OCRLineBox] {
+        guard let helperURL = resolveHelperURL() else {
+            throw OCRError.helperNotFound
+        }
+        let path = fileURL.path
+        let outData = try await Task.detached(priority: .utility) {
+            let process = Process()
+            process.executableURL = helperURL
+            process.arguments = ["--boxes", "--file", path]
+
+            let stdoutPipe = Pipe()
+            let stderrPipe = Pipe()
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = stdoutPipe
+            process.standardError = stderrPipe
+
+            try process.run()
+
+            let out = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            let err = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+
+            if process.terminationStatus != 0 {
+                let errText = String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                throw OCRError.executionFailed(errText)
+            }
+            return out
+        }.value
+
+        guard !outData.isEmpty else { return [] }
+        return try JSONDecoder().decode([OCRLineBox].self, from: outData)
+    }
+
     private static func runWorker(image: CGImage, arguments: [String]) async throws -> Data {
         guard let helperURL = resolveHelperURL() else {
             throw OCRError.helperNotFound
