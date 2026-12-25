@@ -39,7 +39,13 @@ final class ScrollingCaptureController {
     private var grabWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
 
-    private var onComplete: ((CGImage, CGRect, NSScreen) -> Void)?
+    struct StreamedCaptureResult: Sendable {
+        let pngFileURL: URL
+        let pixelSize: CGSize
+        let previewThumbnail: CGImage?
+    }
+
+    private var onComplete: ((StreamedCaptureResult, CGRect, NSScreen) -> Void)?
     private var onCancel: (() -> Void)?
 
     var isActive: Bool { isRunning }
@@ -49,7 +55,7 @@ final class ScrollingCaptureController {
     func start(
         region screenRect: CGRect,
         on screen: NSScreen,
-        onComplete: @escaping (CGImage, CGRect, NSScreen) -> Void,
+        onComplete: @escaping (StreamedCaptureResult, CGRect, NSScreen) -> Void,
         onCancel: @escaping () -> Void
     ) {
         cancel(notifyCallback: false)
@@ -121,14 +127,29 @@ final class ScrollingCaptureController {
         let queue = stitchQueue
 
         Task { @MainActor [weak self] in
-            let stitched: CGImage? = await withCheckedContinuation { continuation in
+            let streamed: StreamedCaptureResult? = await withCheckedContinuation { continuation in
                 queue.async {
-                    continuation.resume(returning: box.stitcher.buildStitchedImage())
+                    let tempURL = RecentCapturesStore.makeTempFileURL(fileExtension: "png")
+                    if let (pxSize, thumb) = box.stitcher.streamStitchedPNG(
+                        to: tempURL,
+                        maxThumbWidth: 500,
+                        maxThumbHeight: 300
+                    ) {
+                        box.stitcher.reset()
+                        continuation.resume(returning: StreamedCaptureResult(
+                            pngFileURL: tempURL,
+                            pixelSize: pxSize,
+                            previewThumbnail: thumb
+                        ))
+                    } else {
+                        try? FileManager.default.removeItem(at: tempURL)
+                        continuation.resume(returning: nil)
+                    }
                 }
             }
             self?.tearDown()
-            if let stitched {
-                done?(stitched, region, screen)
+            if let streamed {
+                done?(streamed, region, screen)
             } else {
                 cancelCb?()
             }

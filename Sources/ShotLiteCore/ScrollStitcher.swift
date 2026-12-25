@@ -171,6 +171,81 @@ public final class ScrollStitcher {
         return canvas.makeCGImage()
     }
 
+    /// Zero-Canvas Lossless Display-P3 Streaming PNG Export:
+    /// Streams all committed strips + tail directly to `outputURL` one scanline at a time (`< 256 KB` encoder scratch RAM,
+    /// `0 MB` full-height `CGImage` allocation!) while simultaneously rendering a compact preview thumbnail (`< 600 KB`).
+    public func streamStitchedPNG(
+        to outputURL: URL,
+        maxThumbWidth: Int = 500,
+        maxThumbHeight: Int = 300
+    ) -> (pixelSize: CGSize, previewThumbnail: CGImage?)? {
+        guard let tailFrame = lastFrame, widthPx > 0 else { return nil }
+
+        var allStrips = committedStrips
+        let tailHeight = max(0, tailFrame.height - lastFrameStartY)
+        if committedStrips.isEmpty {
+            allStrips = [Strip(image: tailFrame, sourceTopY: 0, copyHeight: tailFrame.height)]
+        } else if tailHeight > 0 {
+            allStrips.append(Strip(
+                image: tailFrame,
+                sourceTopY: lastFrameStartY,
+                copyHeight: tailHeight
+            ))
+        }
+
+        let finalHeight = min(maxTotalHeightPx, allStrips.reduce(0) { $0 + $1.copyHeight })
+        guard finalHeight > 0 else { return nil }
+
+        let colorSpace = ImageEncoder.preferredRGBColorSpace(for: tailFrame)
+        guard let png = StreamingPNGEncoder(
+            width: widthPx,
+            height: finalHeight,
+            colorSpace: colorSpace,
+            outputURL: outputURL
+        ) else {
+            return nil
+        }
+
+        // Prepare tiny preview thumbnail canvas directly from strips (no giant full-height CGImage needed!)
+        let scale = min(
+            1.0,
+            min(Double(max(1, maxThumbWidth)) / Double(widthPx), Double(max(1, maxThumbHeight)) / Double(finalHeight))
+        )
+        let thumbW = max(1, Int((Double(widthPx) * scale).rounded()))
+        let thumbH = max(1, Int((Double(finalHeight) * scale).rounded()))
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let thumbCanvas = DirectPageCanvas(width: thumbW, height: thumbH, colorSpace: colorSpace, bitmapInfo: bitmapInfo)
+        thumbCanvas?.context?.interpolationQuality = .medium
+
+        var currentTopY = 0
+        for strip in allStrips {
+            let remaining = finalHeight - currentTopY
+            guard remaining > 0 else { break }
+            let drawH = min(strip.copyHeight, remaining)
+
+            guard png.appendCGImageRows(strip.image, topY: strip.sourceTopY, copyHeight: drawH) else {
+                return nil
+            }
+
+            if let tCtx = thumbCanvas?.context {
+                let y0 = Double(finalHeight - currentTopY - drawH) * scale
+                let y1 = Double(finalHeight - currentTopY) * scale
+                let dstRect = CGRect(x: 0, y: y0, width: Double(thumbW), height: max(1.0, y1 - y0))
+                if strip.sourceTopY == 0 && drawH == strip.image.height {
+                    tCtx.draw(strip.image, in: dstRect)
+                } else if let cropped = strip.image.cropping(to: CGRect(x: 0, y: strip.sourceTopY, width: widthPx, height: drawH)) {
+                    tCtx.draw(cropped, in: dstRect)
+                }
+            }
+
+            currentTopY += drawH
+        }
+
+        guard png.finalizeToFile() else { return nil }
+        let thumbImage = thumbCanvas?.makeCGImage()
+        return (CGSize(width: widthPx, height: finalHeight), thumbImage)
+    }
+
     public func reset() {
         committedStrips.removeAll(keepingCapacity: false)
         lastFrame = nil

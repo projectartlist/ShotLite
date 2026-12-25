@@ -93,8 +93,8 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
     private var panel: PinPanel?
     private var unlockPillPanel: NSPanel?
     private var contentView: PinContentView?
-    private var beforeImage: CGImage?
-    private var afterImage: CGImage?
+    private var beforeVault: LosslessPinVault?
+    private var afterVault: LosslessPinVault?
     private var diffResult: PixelDiffResult?
     private let captureRect: CGRect?
     private weak var originScreen: NSScreen?
@@ -120,16 +120,24 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
         onReshoot: (@MainActor (CGRect, NSScreen) async -> CGImage?)?,
         onClosed: @escaping (PinWindowController) -> Void
     ) {
-        self.beforeImage = image
         self.captureRect = captureRect
         self.originScreen = screen
         let maxW = screen.visibleFrame.width * 0.72
         let maxH = screen.visibleFrame.height * 0.72
         let clampedScale = min(1.0, min(maxW / max(1, initialSize.width), maxH / max(1, initialSize.height)))
-        self.baseSize = CGSize(
+        let computedBase = CGSize(
             width: max(120, floor(initialSize.width * clampedScale)),
             height: max(84, floor(initialSize.height * clampedScale))
         )
+        self.baseSize = computedBase
+        let backingScale = max(1.0, screen.backingScaleFactor)
+        let initialVault = LosslessPinVault(
+            image: image,
+            maxDisplayWidth: max(128, Int((computedBase.width * backingScale).rounded(.up))),
+            maxDisplayHeight: max(96, Int((computedBase.height * backingScale).rounded(.up))),
+            parkImmediately: true
+        )
+        self.beforeVault = initialVault
         self.onCopy = onCopy
         self.onSave = onSave
         self.onReshoot = onReshoot
@@ -161,7 +169,7 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
 
         let view = PinContentView(
             frame: NSRect(origin: .zero, size: baseSize),
-            image: image,
+            beforeVault: initialVault,
             canReshoot: (captureRect != nil && onReshoot != nil),
             initialGhostOpacity: ghostOpacity
         )
@@ -188,10 +196,18 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     func configureInitialComparison(afterImage: CGImage, diffResult: PixelDiffResult?) {
-        self.afterImage = afterImage
         self.diffResult = diffResult
         resizePanelForComparisonImage(diffResult?.normalizedBeforeImage ?? afterImage)
-        contentView?.enterCompareMode(afterImage: afterImage, diffResult: diffResult, initialSplit: 0.5)
+        let screen = originScreen ?? panel?.screen ?? NSScreen.main
+        let scale = max(1.0, screen?.backingScaleFactor ?? 2.0)
+        let nextAfterVault = LosslessPinVault(
+            image: afterImage,
+            maxDisplayWidth: max(128, Int((baseSize.width * scale).rounded(.up))),
+            maxDisplayHeight: max(96, Int((baseSize.height * scale).rounded(.up))),
+            parkImmediately: zoomScale <= 1.05
+        )
+        self.afterVault = nextAfterVault
+        contentView?.enterCompareMode(afterVault: nextAfterVault, diffResult: diffResult, initialSplit: 0.5)
         contentView?.setHoverBarVisibleForPreview(true)
     }
 
@@ -254,7 +270,7 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
               let rect = captureRect,
               let onReshoot,
               let panel,
-              let before = beforeImage else { return }
+              let before = beforeVault?.fullResolutionImage() else { return }
         let targetScreen = originScreen ?? panel.screen ?? NSScreen.main ?? NSScreen.screens.first
         guard let screen = targetScreen else { return }
 
@@ -288,7 +304,6 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
                 return
             }
 
-            self.afterImage = fresh
             SoundFX.playShutter()
 
             let computedDiff = await Task.detached(priority: .userInitiated) {
@@ -298,7 +313,15 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
             guard self.panel != nil else { return }
             self.diffResult = computedDiff
             self.resizePanelForComparisonImage(computedDiff?.normalizedBeforeImage ?? fresh)
-            self.contentView?.enterCompareMode(afterImage: fresh, diffResult: computedDiff)
+            let scale = max(1.0, screen.backingScaleFactor)
+            let nextAfterVault = LosslessPinVault(
+                image: fresh,
+                maxDisplayWidth: max(128, Int((self.baseSize.width * scale).rounded(.up))),
+                maxDisplayHeight: max(96, Int((self.baseSize.height * scale).rounded(.up))),
+                parkImmediately: self.zoomScale <= 1.05
+            )
+            self.afterVault = nextAfterVault
+            self.contentView?.enterCompareMode(afterVault: nextAfterVault, diffResult: computedDiff)
 
             let pct = computedDiff.map { String(format: "%.1f%%", $0.changedPercent) } ?? ""
             let msg = pct.isEmpty
@@ -309,8 +332,8 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     private func triggerCopyBeforeAfterCard() {
-        guard let before = beforeImage,
-              let after = afterImage,
+        guard let before = beforeVault?.fullResolutionImage(),
+              let after = afterVault?.fullResolutionImage(),
               let screen = panel?.screen ?? NSScreen.main else { return }
 
         Task { @MainActor [weak self] in
@@ -421,14 +444,14 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
     }
 
     private func activeExportImage() -> CGImage? {
-        guard let view = contentView else { return beforeImage }
+        guard let view = contentView else { return beforeVault?.fullResolutionImage() }
         switch view.compareMode {
         case .single:
-            return beforeImage
+            return beforeVault?.fullResolutionImage()
         case .split:
-            return afterImage ?? beforeImage
+            return afterVault?.fullResolutionImage() ?? beforeVault?.fullResolutionImage()
         case .diff:
-            return diffResult?.diffImage ?? afterImage ?? beforeImage
+            return diffResult?.diffImage ?? afterVault?.fullResolutionImage() ?? beforeVault?.fullResolutionImage()
         }
     }
 
@@ -450,6 +473,7 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
 
     private func setZoom(_ newZoom: CGFloat) {
         guard let panel else { return }
+        let previousZoom = zoomScale
         zoomScale = newZoom
         let oldFrame = panel.frame
         let newW = max(96, floor(baseSize.width * zoomScale))
@@ -459,12 +483,22 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
             y: floor(oldFrame.midY - newH / 2)
         )
         panel.setFrame(NSRect(origin: newOrigin, size: NSSize(width: newW, height: newH)), display: true)
+        if zoomScale > 1.05, previousZoom <= 1.05 {
+            _ = beforeVault?.fullResolutionImage(keepInflated: true)
+            _ = afterVault?.fullResolutionImage(keepInflated: true)
+            contentView?.refreshVaultLayerContents()
+        } else if zoomScale <= 1.02, previousZoom > 1.02 {
+            beforeVault?.parkFullResolution()
+            afterVault?.parkFullResolution()
+            contentView?.refreshVaultLayerContents()
+            MemoryStats.reclaimUnusedMemory()
+        }
         contentView?.updateZoomRendering(zoomScale: zoomScale)
         contentView?.showZoomPercent(Int((zoomScale * 100).rounded()))
     }
 
     func closeAndRelease() {
-        guard panel != nil || beforeImage != nil else { return }
+        guard panel != nil || beforeVault != nil else { return }
         hideUnlockPill()
         autoreleasepool {
             contentView?.teardown()
@@ -472,8 +506,10 @@ private final class PinWindowController: NSObject, NSWindowDelegate {
             panel?.releaseBackingStoreAndClose()
             panel = nil
             contentView = nil
-            beforeImage = nil
-            afterImage = nil
+            beforeVault?.releaseAll()
+            afterVault?.releaseAll()
+            beforeVault = nil
+            afterVault = nil
             diffResult = nil
             CATransaction.flush()
         }
@@ -590,8 +626,8 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         return q
     }()
 
-    private var beforeImage: CGImage?
-    private var afterImage: CGImage?
+    private var beforeVault: LosslessPinVault?
+    private var afterVault: LosslessPinVault?
     private var diffResult: PixelDiffResult?
     private(set) var compareMode: CompareMode = .single
     private var splitRatio: CGFloat = 0.5
@@ -599,7 +635,8 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
     private let canReshoot: Bool
 
     private let exportLock = NSLock()
-    private nonisolated(unsafe) var exportImageRef: CGImage?
+    private nonisolated(unsafe) var exportVaultRef: LosslessPinVault?
+    private nonisolated(unsafe) var exportFallbackImageRef: CGImage?
 
     // GPU Layers
     private let beforeLayer = CALayer()
@@ -639,9 +676,9 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
     var onMagnify: ((CGFloat) -> Void)?
     var onResetZoom: (() -> Void)?
 
-    init(frame: NSRect, image: CGImage, canReshoot: Bool = false, initialGhostOpacity: CGFloat = 0.45) {
-        self.beforeImage = image
-        self.exportImageRef = image
+    init(frame: NSRect, beforeVault: LosslessPinVault, canReshoot: Bool = false, initialGhostOpacity: CGFloat = 0.45) {
+        self.beforeVault = beforeVault
+        self.exportVaultRef = beforeVault
         self.canReshoot = canReshoot
         super.init(frame: frame)
         wantsLayer = true
@@ -659,7 +696,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
             "frame": NSNull(),
         ]
 
-        beforeLayer.contents = image
+        beforeLayer.contents = beforeVault.displayImage
         beforeLayer.contentsGravity = .resizeAspect
         beforeLayer.minificationFilter = .trilinear
         beforeLayer.magnificationFilter = .linear
@@ -716,14 +753,15 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         updateCompareLayers()
     }
 
-    func enterCompareMode(afterImage: CGImage, diffResult: PixelDiffResult?, initialSplit: CGFloat = 0.5) {
-        self.afterImage = afterImage
+    func enterCompareMode(afterVault: LosslessPinVault, diffResult: PixelDiffResult?, initialSplit: CGFloat = 0.5) {
+        self.afterVault = afterVault
         self.diffResult = diffResult
         self.splitRatio = max(0.05, min(0.95, initialSplit))
         self.compareMode = .split
 
         exportLock.lock()
-        exportImageRef = afterImage
+        exportVaultRef = afterVault
+        exportFallbackImageRef = nil
         exportLock.unlock()
 
         compareToggleBtn?.isHidden = false
@@ -734,13 +772,18 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
     }
 
     func toggleDiffMode() {
-        guard afterImage != nil else { return }
+        guard afterVault != nil else { return }
         if compareMode == .split {
             compareMode = .diff
         } else {
             compareMode = .split
         }
         applyCompareVisualState()
+    }
+
+    func refreshVaultLayerContents() {
+        applyCompareVisualState()
+        CATransaction.flush()
     }
 
     func setGhostModeVisual(_ active: Bool) {
@@ -755,8 +798,11 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         CATransaction.setDisableActions(true)
         switch compareMode {
         case .single:
-            beforeLayer.contents = beforeImage
-            exportImageRef = beforeImage
+            beforeLayer.contents = beforeVault?.displayImage
+            exportLock.lock()
+            exportVaultRef = beforeVault
+            exportFallbackImageRef = nil
+            exportLock.unlock()
             afterLayer.isHidden = true
             dividerLineLayer.isHidden = true
             dividerKnobLayer.isHidden = true
@@ -764,9 +810,12 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
             afterTag.isHidden = true
 
         case .split:
-            beforeLayer.contents = diffResult?.normalizedBeforeImage ?? beforeImage
-            afterLayer.contents = diffResult?.alignedAfterImage ?? afterImage
-            exportImageRef = afterImage ?? beforeImage
+            beforeLayer.contents = diffResult?.normalizedBeforeImage ?? beforeVault?.displayImage
+            afterLayer.contents = diffResult?.alignedAfterImage ?? afterVault?.displayImage
+            exportLock.lock()
+            exportVaultRef = afterVault ?? beforeVault
+            exportFallbackImageRef = nil
+            exportLock.unlock()
             afterLayer.isHidden = false
             dividerLineLayer.isHidden = false
             dividerKnobLayer.isHidden = false
@@ -777,9 +826,17 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
             compareToggleBtn?.setSymbol("waveform.path.ecg", pointSize: 11.5)
 
         case .diff:
-            let activeDiff = diffResult?.diffImage ?? afterImage ?? beforeImage
+            let activeDiff = diffResult?.diffImage ?? afterVault?.displayImage ?? beforeVault?.displayImage
             beforeLayer.contents = activeDiff
-            exportImageRef = activeDiff
+            exportLock.lock()
+            if let diffImg = diffResult?.diffImage {
+                exportVaultRef = nil
+                exportFallbackImageRef = diffImg
+            } else {
+                exportVaultRef = afterVault ?? beforeVault
+                exportFallbackImageRef = nil
+            }
+            exportLock.unlock()
             afterLayer.isHidden = true
             dividerLineLayer.isHidden = true
             dividerKnobLayer.isHidden = true
@@ -1093,7 +1150,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         }
 
         // Hold Option while dragging to export PNG file straight to Finder / Chrome / Slack
-        if event.modifierFlags.contains(.option), let image = (exportImageRef ?? afterImage ?? beforeImage) {
+        if event.modifierFlags.contains(.option), let image = (exportFallbackImageRef ?? afterVault?.displayImage ?? beforeVault?.displayImage) {
             let provider = NSFilePromiseProvider(fileType: UTType.png.identifier, delegate: self)
             let item = NSDraggingItem(pasteboardWriter: provider)
             let preview = NSImage(cgImage: image, size: bounds.size)
@@ -1156,7 +1213,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         if canReshoot {
             menu.addItem(withTitle: L10n.text(en: "Re-Shoot Exact Frame (⌘R)", tr: "Aynı Kareyi Tekrar Çek (⌘R)"), action: #selector(handleReshoot), keyEquivalent: "").target = self
         }
-        if afterImage != nil {
+        if afterVault != nil {
             menu.addItem(withTitle: L10n.text(en: "Toggle Split / Pixel-Diff X-Ray (D)", tr: "Perde / Piksel Farkı X-Ray (D)"), action: #selector(handleToggleDiff), keyEquivalent: "").target = self
             menu.addItem(withTitle: L10n.text(en: "Copy Before/After PR Card (⌘E)", tr: "Önce/Sonra Kartını Kopyala (⌘E)"), action: #selector(handleCopyCard), keyEquivalent: "").target = self
             menu.addItem(.separator())
@@ -1177,7 +1234,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         if flags == .command && key == "c" { onCopy?(); return true }
         if flags == .command && key == "s" { onSave?(); return true }
         if flags == .command && key == "r" && canReshoot { onReshoot?(); return true }
-        if flags == .command && key == "e" && afterImage != nil { onCopyBeforeAfterCard?(); return true }
+        if flags == .command && key == "e" && afterVault != nil { onCopyBeforeAfterCard?(); return true }
         if flags == .command && key == "w" { onClose?(); return true }
         if event.keyCode == 53 { onClose?(); return true }
         return super.performKeyEquivalent(with: event)
@@ -1190,7 +1247,7 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
             onClose?()
         } else if noMods && key == "g" {
             onToggleGhost?()
-        } else if noMods && key == "d" && afterImage != nil {
+        } else if noMods && key == "d" && afterVault != nil {
             toggleDiffMode()
         } else {
             super.keyDown(with: event)
@@ -1217,10 +1274,20 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         completionHandler: @escaping (Error?) -> Void
     ) {
         exportLock.lock()
-        let img = exportImageRef
+        let vault = exportVaultRef
+        let fallbackImg = exportFallbackImageRef
         exportLock.unlock()
 
-        guard let img, let data = ImageEncoder.encode(img, format: .png) else {
+        let encoded: Data?
+        if let vault {
+            encoded = vault.losslessPNGData()
+        } else if let fallbackImg {
+            encoded = ImageEncoder.encode(fallbackImg, format: .png)
+        } else {
+            encoded = nil
+        }
+
+        guard let data = encoded else {
             completionHandler(NSError(domain: "ShotLite", code: 1))
             return
         }
@@ -1257,11 +1324,12 @@ final class PinContentView: NSView, NSDraggingSource, NSFilePromiseProviderDeleg
         opacitySlider = nil
         beforeLayer.contents = nil
         afterLayer.contents = nil
-        beforeImage = nil
-        afterImage = nil
+        beforeVault = nil
+        afterVault = nil
         diffResult = nil
         exportLock.lock()
-        exportImageRef = nil
+        exportVaultRef = nil
+        exportFallbackImageRef = nil
         exportLock.unlock()
         onCopy = nil
         onSave = nil

@@ -372,10 +372,11 @@ public enum BeautifyRenderer {
             let outerRadius = min(config.cornerRadius * unit, min(cardRect.width, cardRect.height) * 0.25)
             let outerPath = CGPath(roundedRect: cardRect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
 
-            // 1–4. Fused Single-Pass Synthesis:
+            // 1–4. Fused Single-Pass Synthesis (ARM64 4-Wide SIMD + Theorem-Exact Constant Span Partitioning):
             //   - Band-limited 64×64 Display-P3 Aurora Mesh bilinearly interpolated to full Retina
             //   - Organic midtone-weighted film grain + 1.6% anti-banding micro-dither
             //   - Closed-form analytic dual Gaussian rounded-rect drop shadows (`0 KB` offscreen shadow buffers!)
+            //   - Inline analytic sub-pixel SDF frosted glass bezel & outer specular rim for `.glassBezel` (`0 KB` clip mask!)
             synthesizeBackdropGrainAndShadows(
                 dstBase: canvasBytes,
                 dstBytesPerRow: canvas.bytesPerRow,
@@ -387,7 +388,8 @@ public enum BeautifyRenderer {
                 shadowIntensity: config.shadowIntensity,
                 cardRect: cardRect,
                 cornerRadius: outerRadius,
-                unit: unit
+                unit: unit,
+                synthesizeGlassBezel: config.frameStyle == .glassBezel
             )
 
             // 5. Render Frame Style + Clipped Screenshot
@@ -408,36 +410,8 @@ public enum BeautifyRenderer {
                 ctx.restoreGState()
 
             case .glassBezel:
-                // Frosted translucent glass surround
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.clip()
-
-                let bezelTop = palette.isLightSurface
-                    ? CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.72)
-                    : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.22)
-                let bezelBottom = palette.isLightSurface
-                    ? CGColor(srgbRed: 0.90, green: 0.92, blue: 0.96, alpha: 0.52)
-                    : CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 0.08)
-                if let bezelGrad = CGGradient(colorsSpace: cs, colors: [bezelTop, bezelBottom] as CFArray, locations: [0, 1]) {
-                    ctx.drawLinearGradient(
-                        bezelGrad,
-                        start: CGPoint(x: cardRect.midX, y: cardRect.maxY),
-                        end: CGPoint(x: cardRect.midX, y: cardRect.minY),
-                        options: []
-                    )
-                }
-                ctx.restoreGState()
-
-                // Outer glass rim highlight
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: palette.isLightSurface ? 0.85 : 0.42))
-                ctx.setLineWidth(max(1.0, 1.25 * unit))
-                ctx.strokePath()
-                ctx.restoreGState()
-
-                // Inner screenshot with concentric corner radius
+                // Frosted glass surround + outer specular rim were already synthesized analytically with 0 clip buffers!
+                // Now draw only the inner screenshot + inner hairline.
                 let innerRect = cardRect.insetBy(dx: bezelPad, dy: bezelPad)
                 let innerRadius = max(2, outerRadius - bezelPad * 0.65)
                 let innerPath = CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil)
@@ -535,6 +509,62 @@ public enum BeautifyRenderer {
         return x >= 0 ? val : -val
     }
 
+    /// 4-wide ARM64 NEON vectorized `erf(x)` (`SIMD4<Float>`, `0` branches, `0` `exp()` calls).
+    @inline(__always)
+    private static func fastErf4(_ x: SIMD4<Float>) -> SIMD4<Float> {
+        let negMask = x .< SIMD4<Float>.zero
+        let absX = x.replacing(with: -x, where: negMask)
+        let a = pointwiseMin(absX, SIMD4<Float>(repeating: 3.6))
+        var t = SIMD4<Float>(repeating: 0.078108)
+        t = t * a + SIMD4<Float>(repeating: 0.000972)
+        t = t * a + SIMD4<Float>(repeating: 0.230389)
+        t = t * a + SIMD4<Float>(repeating: 0.278393)
+        t = t * a + SIMD4<Float>(repeating: 1.0)
+        let t2 = t * t
+        let val = SIMD4<Float>(repeating: 1.0) - (SIMD4<Float>(repeating: 1.0) / (t2 * t2))
+        return val.replacing(with: -val, where: negMask)
+    }
+
+    @inline(__always)
+    private static func roundedRectSDF(
+        dx: Float,
+        dy: Float,
+        innerHX: Float,
+        innerHY: Float,
+        radius: Float
+    ) -> Float {
+        let qx = dx - innerHX
+        let qy = dy - innerHY
+        if qx > 0 && qy > 0 {
+            return sqrtf(qx * qx + qy * qy) - radius
+        }
+        return max(qx, qy) - radius
+    }
+
+    /// 4-wide ARM64 NEON vectorized 2D rounded-box SDF (`fsqrt.4s` only when corners overlap).
+    @inline(__always)
+    private static func roundedRectSDF4(
+        dx: SIMD4<Float>,
+        dy: Float,
+        innerHX: Float,
+        innerHY: Float,
+        radius: Float
+    ) -> SIMD4<Float> {
+        let qx = dx - SIMD4<Float>(repeating: innerHX)
+        let qyScalar = dy - innerHY
+        let qy = SIMD4<Float>(repeating: qyScalar)
+        let box = pointwiseMax(qx, qy) - SIMD4<Float>(repeating: radius)
+        if qyScalar <= 0 {
+            return box
+        }
+        let cornerMask = qx .> SIMD4<Float>.zero
+        if cornerMask == SIMDMask<SIMD4<Float.SIMDMaskScalar>>(repeating: false) {
+            return box
+        }
+        let cornerDist = (qx * qx + qy * qy).squareRoot() - SIMD4<Float>(repeating: radius)
+        return box.replacing(with: cornerDist, where: cornerMask)
+    }
+
     /// Evaluates the exact 2D rounded-box signed distance and Gaussian `erfc` shadow falloff with `0` `sqrt` calls
     /// outside the 4 small outer corner quadrants and `0 KB` offscreen buffers.
     @inline(__always)
@@ -547,18 +577,33 @@ public enum BeautifyRenderer {
         invSqrt2Sigma: Float,
         maxAlpha: Float
     ) -> Float {
-        let qx = dx - innerHX
-        let qy = dy - innerHY
-        let sdf: Float
-        if qx > 0 && qy > 0 {
-            sdf = sqrtf(qx * qx + qy * qy) - radius
-        } else {
-            sdf = max(qx, qy) - radius
-        }
+        let sdf = roundedRectSDF(dx: dx, dy: dy, innerHX: innerHX, innerHY: innerHY, radius: radius)
         let z = sdf * invSqrt2Sigma
         if z >= 3.5 { return 0 }
         if z <= -3.5 { return maxAlpha }
         return maxAlpha * 0.5 * (1.0 - fastErf(z))
+    }
+
+    @inline(__always)
+    private static func roundedRectGaussianShadowAlphaQ8_4(
+        dx: SIMD4<Float>,
+        dy: Float,
+        innerHX: Float,
+        innerHY: Float,
+        radius: Float,
+        invSqrt2Sigma: Float,
+        maxAlphaScale256: Float
+    ) -> SIMD4<Int32> {
+        let sdf = roundedRectSDF4(dx: dx, dy: dy, innerHX: innerHX, innerHY: innerHY, radius: radius)
+        let z = sdf * SIMD4<Float>(repeating: invSqrt2Sigma)
+        let clampedZ = pointwiseMin(pointwiseMax(z, SIMD4<Float>(repeating: -3.5)), SIMD4<Float>(repeating: 3.5))
+        let a256 = SIMD4<Float>(repeating: maxAlphaScale256 * 0.5) * (SIMD4<Float>(repeating: 1.0) - fastErf4(clampedZ))
+        return SIMD4<Int32>(
+            Int32(a256[0].rounded()),
+            Int32(a256[1].rounded()),
+            Int32(a256[2].rounded()),
+            Int32(a256[3].rounded())
+        )
     }
 
     private static func synthesizeBackdropGrainAndShadows(
@@ -572,7 +617,8 @@ public enum BeautifyRenderer {
         shadowIntensity: CGFloat,
         cardRect: CGRect,
         cornerRadius: CGFloat,
-        unit: CGFloat
+        unit: CGFloat,
+        synthesizeGlassBezel: Bool = false
     ) {
         // Sample the low-frequency Aurora mesh into a 64×64 Display-P3/sRGB LUT (4,096 px vs 7,000,000 px!)
         let gridW = 64
@@ -600,7 +646,7 @@ public enum BeautifyRenderer {
             )
         }
 
-        // Precompute fixed-point horizontal grid indices & weights (Q8: 0..256)
+        // Precompute fixed-point horizontal grid column indices (0..<64, stride 3) & weights (Q8: 0..256)
         var xIdx0 = [Int](repeating: 0, count: outW)
         var xIdx1 = [Int](repeating: 0, count: outW)
         var xFrac = [Int](repeating: 0, count: outW)
@@ -609,8 +655,8 @@ public enum BeautifyRenderer {
             let gx = Float(x) * xScale
             let i0 = min(gridW - 1, Int(gx))
             let i1 = min(gridW - 1, i0 + 1)
-            xIdx0[x] = i0 * 4
-            xIdx1[x] = i1 * 4
+            xIdx0[x] = i0 * 3
+            xIdx1[x] = i1 * 3
             xFrac[x] = Int(((gx - Float(i0)) * 256.0).rounded())
         }
         let yScale = outH > 1 ? Float(gridH - 1) / Float(outH - 1) : 0
@@ -638,6 +684,7 @@ public enum BeautifyRenderer {
         let reach1 = 3.5 * sigma1
         let atten1 = min(1.0, fastErf(hx * invS1)) * min(1.0, fastErf(hy * invS1))
         let maxA1: Float = 0.42 * s * atten1
+        let maxA1Scale256: Float = maxA1 * 256.0
 
         // Shadow 2: tight contact key shadow (offset -5*unit*s, blur 14*unit*s, pure black)
         let cy2 = cyCG - Float(5.0 * unit) * s
@@ -646,8 +693,31 @@ public enum BeautifyRenderer {
         let reach2 = 3.5 * sigma2
         let atten2 = min(1.0, fastErf(hx * invS2)) * min(1.0, fastErf(hy * invS2))
         let maxA2: Float = 0.33 * s * atten2
+        let maxA2Scale256: Float = maxA2 * 256.0
 
-        let maxReachX = max(reach1, reach2)
+        // Analytic frosted-glass bezel & outer specular rim parameters (0 KB offscreen clip mask!)
+        let rimHalfW = Float(max(1.0, 1.25 * unit)) * 0.5
+        let glassMargin = rimHalfW + 1.0
+        let rimMaxAlpha256 = Float(palette.isLightSurface ? 0.85 : 0.42) * 256.0
+        let cardMaxY = Float(cardRect.maxY)
+        let cardInvH = 1.0 / max(1.0, Float(cardRect.height))
+        let isLight = palette.isLightSurface
+
+        let maxReachX = max(hasShadow ? max(reach1, reach2) : 0, synthesizeGlassBezel ? glassMargin : 0)
+        // Theorem-exact horizontal half-span where clamped SDF(dx, dy) == clamped SDF(0, dy)
+        let constHalfSpan = min(innerHX, hx - maxReachX)
+
+        let activeLeftX = max(0, Int(floor(cx - hx - maxReachX - 1.0)))
+        let activeRightX = min(outW, Int(ceil(cx + hx + maxReachX + 1.0)))
+        let constLeftX: Int
+        let constRightX: Int
+        if constHalfSpan > 1.0 {
+            constLeftX = max(activeLeftX, min(activeRightX, Int(ceil(cx - constHalfSpan))))
+            constRightX = max(constLeftX, min(activeRightX, Int(floor(cx + constHalfSpan))))
+        } else {
+            constLeftX = activeLeftX
+            constRightX = activeLeftX
+        }
 
         struct ScanlineContext: @unchecked Sendable {
             let gPtr: UnsafePointer<UInt8>
@@ -673,95 +743,260 @@ public enum BeautifyRenderer {
                             )
 
                             let renderRowRange: @Sendable (Int, Int) -> Void = { yStart, yEnd in
-                                for y in yStart..<yEnd {
-                                    let gy = Float(y) * yScale
-                                    let gy0 = min(gridH - 1, Int(gy))
-                                    let gy1 = min(gridH - 1, gy0 + 1)
-                                    let fy = Int(((gy - Float(gy0)) * 256.0).rounded())
-                                    let invFY = 256 - fy
+                                // Thread-local 64-column vertically pre-collapsed Q8 Aurora buffer (`64 * 3 = 192` ints in L1!)
+                                var rowAuroraQ8 = [Int](repeating: 0, count: gridW * 3)
 
-                                    let row0 = sc.gPtr.advanced(by: gy0 * gridW * 4)
-                                    let row1 = sc.gPtr.advanced(by: gy1 * gridW * 4)
-                                    let noiseRow = sc.nPtr.advanced(by: (y & 127) << 7)
-                                    let outRow = sc.dstPtr.advanced(by: y * dstBytesPerRow)
+                                rowAuroraQ8.withUnsafeMutableBufferPointer { aurBuf in
+                                    let aur = aurBuf.baseAddress!
 
-                                    // CGBitmapContext row 0 is top of image (`py_cg = outH - 1 - y + 0.5`)
-                                    let pyCG = Float(outH - 1 - y) + 0.5
-                                    let dy1 = abs(pyCG - cy1)
-                                    let dy2 = abs(pyCG - cy2)
-                                    let rowHasS1 = hasShadow && (dy1 < hy + reach1)
-                                    let rowHasS2 = hasShadow && (dy2 < hy + reach2)
-                                    let rowHasAnyShadow = rowHasS1 || rowHasS2
+                                    for y in yStart..<yEnd {
+                                        let gy = Float(y) * yScale
+                                        let gy0 = min(gridH - 1, Int(gy))
+                                        let gy1 = min(gridH - 1, gy0 + 1)
+                                        let fy = Int(((gy - Float(gy0)) * 256.0).rounded())
+                                        let invFY = 256 - fy
 
-                                    for x in 0..<outW {
-                                        let o0 = sc.pX0[x]
-                                        let o1 = sc.pX1[x]
-                                        let fx = sc.pXF[x]
-                                        let invFX = 256 - fx
+                                        let row0 = sc.gPtr.advanced(by: gy0 * gridW * 4)
+                                        let row1 = sc.gPtr.advanced(by: gy1 * gridW * 4)
+                                        // Separable vertical Q8 pre-collapse across only 64 grid columns (bit-identical to full 2D 4-tap!)
+                                        for col in 0..<gridW {
+                                            let c4 = col * 4
+                                            let c3 = col * 3
+                                            aur[c3]     = Int(row0[c4])     * invFY + Int(row1[c4])     * fy
+                                            aur[c3 + 1] = Int(row0[c4 + 1]) * invFY + Int(row1[c4 + 1]) * fy
+                                            aur[c3 + 2] = Int(row0[c4 + 2]) * invFY + Int(row1[c4 + 2]) * fy
+                                        }
 
-                                        let topB = Int(row0[o0]) * invFX + Int(row0[o1]) * fx
-                                        let botB = Int(row1[o0]) * invFX + Int(row1[o1]) * fx
-                                        var b = (topB * invFY + botB * fy + 32_768) >> 16
+                                        let noiseRow = sc.nPtr.advanced(by: (y & 127) << 7)
+                                        let outRow32 = UnsafeMutableRawPointer(sc.dstPtr.advanced(by: y * dstBytesPerRow))
+                                            .assumingMemoryBound(to: UInt32.self)
 
-                                        let topG = Int(row0[o0 + 1]) * invFX + Int(row0[o1 + 1]) * fx
-                                        let botG = Int(row1[o0 + 1]) * invFX + Int(row1[o1 + 1]) * fx
-                                        var g = (topG * invFY + botG * fy + 32_768) >> 16
+                                        let pyCG = Float(outH - 1 - y) + 0.5
+                                        let dy1 = abs(pyCG - cy1)
+                                        let dy2 = abs(pyCG - cy2)
+                                        let dyCard = abs(pyCG - cyCG)
+                                        let rowHasS1 = hasShadow && (dy1 < hy + reach1)
+                                        let rowHasS2 = hasShadow && (dy2 < hy + reach2)
+                                        let rowHasGlass = synthesizeGlassBezel && (dyCard < hy + glassMargin)
 
-                                        let topR = Int(row0[o0 + 2]) * invFX + Int(row0[o1 + 2]) * fx
-                                        let botR = Int(row1[o0 + 2]) * invFX + Int(row1[o1 + 2]) * fx
-                                        var rCh = (topR * invFY + botR * fy + 32_768) >> 16
+                                        @inline(__always)
+                                        func basePixelRGB(at x: Int) -> (Int, Int, Int) {
+                                            let o0 = sc.pX0[x]
+                                            let o1 = sc.pX1[x]
+                                            let fx = sc.pXF[x]
+                                            let invFX = 256 - fx
+                                            let d = (Int(noiseRow[x & 127]) * grainStrengthQ8 + 128) >> 8
+                                            let b = max(0, min(255, ((aur[o0]     * invFX + aur[o1]     * fx + 32_768) >> 16) + d))
+                                            let g = max(0, min(255, ((aur[o0 + 1] * invFX + aur[o1 + 1] * fx + 32_768) >> 16) + d))
+                                            let rC = max(0, min(255, ((aur[o0 + 2] * invFX + aur[o1 + 2] * fx + 32_768) >> 16) + d))
+                                            return (b, g, rC)
+                                        }
 
-                                        // Organic film grain + anti-banding micro-dither
-                                        let n = Int(noiseRow[x & 127])
-                                        let d = (n * grainStrengthQ8 + 128) >> 8
-                                        b = max(0, min(255, b + d))
-                                        g = max(0, min(255, g + d))
-                                        rCh = max(0, min(255, rCh + d))
+                                        @inline(__always)
+                                        func packBGRA32(_ b: Int, _ g: Int, _ rC: Int) -> UInt32 {
+                                            UInt32(truncatingIfNeeded: b)
+                                                | (UInt32(truncatingIfNeeded: g) << 8)
+                                                | (UInt32(truncatingIfNeeded: rC) << 16)
+                                                | 0xFF00_0000
+                                        }
 
-                                        if rowHasAnyShadow {
-                                            let dx = abs(Float(x) + 0.5 - cx)
-                                            if dx < hx + maxReachX {
-                                                if rowHasS1 && dx < hx + reach1 {
-                                                    let a1 = roundedRectGaussianShadowAlpha(
-                                                        dx: dx, dy: dy1,
+                                        if !rowHasS1 && !rowHasS2 && !rowHasGlass {
+                                            // Pure backdrop row: 0 shadow/bezel branches across entire scanline!
+                                            for x in 0..<outW {
+                                                let (b, g, rC) = basePixelRGB(at: x)
+                                                outRow32[x] = packBGRA32(b, g, rC)
+                                            }
+                                            continue
+                                        }
+
+                                        // Precompute row-constant frosted-glass color (vertical linear gradient from cardRect.maxY to minY)
+                                        let glassColB: Int
+                                        let glassColG: Int
+                                        let glassColR: Int
+                                        let glassBaseAlpha256: Float
+                                        if rowHasGlass {
+                                            let t = min(1.0, max(0.0, (cardMaxY - pyCG) * cardInvH))
+                                            if isLight {
+                                                glassColR = Int(((1.0 + (0.90 - 1.0) * t) * 255.0).rounded())
+                                                glassColG = Int(((1.0 + (0.92 - 1.0) * t) * 255.0).rounded())
+                                                glassColB = Int(((1.0 + (0.96 - 1.0) * t) * 255.0).rounded())
+                                                glassBaseAlpha256 = (0.72 + (0.52 - 0.72) * t) * 256.0
+                                            } else {
+                                                glassColR = 255
+                                                glassColG = 255
+                                                glassColB = 255
+                                                glassBaseAlpha256 = (0.22 + (0.08 - 0.22) * t) * 256.0
+                                            }
+                                        } else {
+                                            glassColB = 255; glassColG = 255; glassColR = 255; glassBaseAlpha256 = 0
+                                        }
+
+                                        @inline(__always)
+                                        func applyOverlaysAndPack(
+                                            x: Int,
+                                            s1Q: Int,
+                                            s2Q: Int,
+                                            glassFillQ: Int,
+                                            rimQ: Int
+                                        ) -> UInt32 {
+                                            var (b, g, rC) = basePixelRGB(at: x)
+                                            if s1Q > 0 {
+                                                let inv = 256 - s1Q
+                                                b  = (b  * inv + 15 * s1Q + 128) >> 8
+                                                g  = (g  * inv + 5  * s1Q + 128) >> 8
+                                                rC = (rC * inv + 3  * s1Q + 128) >> 8
+                                            }
+                                            if s2Q > 0 {
+                                                let inv = 256 - s2Q
+                                                b  = (b  * inv + 128) >> 8
+                                                g  = (g  * inv + 128) >> 8
+                                                rC = (rC * inv + 128) >> 8
+                                            }
+                                            if glassFillQ > 0 {
+                                                let inv = 256 - glassFillQ
+                                                b  = (b  * inv + glassColB * glassFillQ + 128) >> 8
+                                                g  = (g  * inv + glassColG * glassFillQ + 128) >> 8
+                                                rC = (rC * inv + glassColR * glassFillQ + 128) >> 8
+                                            }
+                                            if rimQ > 0 {
+                                                let inv = 256 - rimQ
+                                                let add = 255 * rimQ + 128
+                                                b  = (b  * inv + add) >> 8
+                                                g  = (g  * inv + add) >> 8
+                                                rC = (rC * inv + add) >> 8
+                                            }
+                                            return packBGRA32(b, g, rC)
+                                        }
+
+                                        // Helper to SIMD-evaluate a narrow left/right fringe range `[x0 ..< x1]` 4 pixels at a time
+                                        @inline(__always)
+                                        func renderFringe(from x0: Int, to x1: Int) {
+                                            var x = x0
+                                            while x + 4 <= x1 {
+                                                let xVec = SIMD4<Float>(
+                                                    Float(x) + 0.5,
+                                                    Float(x + 1) + 0.5,
+                                                    Float(x + 2) + 0.5,
+                                                    Float(x + 3) + 0.5
+                                                )
+                                                let diffX = xVec - SIMD4<Float>(repeating: cx)
+                                                let dx4 = diffX.replacing(with: -diffX, where: diffX .< SIMD4<Float>.zero)
+
+                                                let s1Vec = rowHasS1
+                                                    ? roundedRectGaussianShadowAlphaQ8_4(
+                                                        dx: dx4, dy: dy1,
                                                         innerHX: innerHX, innerHY: innerHY, radius: r,
-                                                        invSqrt2Sigma: invS1, maxAlpha: maxA1
+                                                        invSqrt2Sigma: invS1, maxAlphaScale256: maxA1Scale256
                                                     )
-                                                    if a1 > 0.001 {
-                                                        let aQ = Int((a1 * 256.0).rounded())
-                                                        let invAQ = 256 - aQ
-                                                        b = (b * invAQ + 15 * aQ + 128) >> 8
-                                                        g = (g * invAQ + 5 * aQ + 128) >> 8
-                                                        rCh = (rCh * invAQ + 3 * aQ + 128) >> 8
-                                                    }
-                                                }
-                                                if rowHasS2 && dx < hx + reach2 {
-                                                    let a2 = roundedRectGaussianShadowAlpha(
-                                                        dx: dx, dy: dy2,
+                                                    : SIMD4<Int32>.zero
+
+                                                let s2Vec = rowHasS2
+                                                    ? roundedRectGaussianShadowAlphaQ8_4(
+                                                        dx: dx4, dy: dy2,
                                                         innerHX: innerHX, innerHY: innerHY, radius: r,
-                                                        invSqrt2Sigma: invS2, maxAlpha: maxA2
+                                                        invSqrt2Sigma: invS2, maxAlphaScale256: maxA2Scale256
                                                     )
-                                                    if a2 > 0.001 {
-                                                        let invAQ = 256 - Int((a2 * 256.0).rounded())
-                                                        b = (b * invAQ + 128) >> 8
-                                                        g = (g * invAQ + 128) >> 8
-                                                        rCh = (rCh * invAQ + 128) >> 8
-                                                    }
+                                                    : SIMD4<Int32>.zero
+
+                                                var gfVec = SIMD4<Int32>.zero
+                                                var rmVec = SIMD4<Int32>.zero
+                                                if rowHasGlass {
+                                                    let sdf4 = roundedRectSDF4(
+                                                        dx: dx4, dy: dyCard,
+                                                        innerHX: innerHX, innerHY: innerHY, radius: r
+                                                    )
+                                                    let cov4 = pointwiseMin(
+                                                        SIMD4<Float>(repeating: 1.0),
+                                                        pointwiseMax(SIMD4<Float>.zero, SIMD4<Float>(repeating: 0.5) - sdf4)
+                                                    ) * SIMD4<Float>(repeating: glassBaseAlpha256)
+                                                    let absSdf4 = sdf4.replacing(with: -sdf4, where: sdf4 .< SIMD4<Float>.zero)
+                                                    let rCov4 = pointwiseMin(
+                                                        SIMD4<Float>(repeating: 1.0),
+                                                        pointwiseMax(SIMD4<Float>.zero, SIMD4<Float>(repeating: rimHalfW + 0.5) - absSdf4)
+                                                    ) * SIMD4<Float>(repeating: rimMaxAlpha256)
+                                                    gfVec = SIMD4<Int32>(
+                                                        Int32(cov4[0].rounded()), Int32(cov4[1].rounded()),
+                                                        Int32(cov4[2].rounded()), Int32(cov4[3].rounded())
+                                                    )
+                                                    rmVec = SIMD4<Int32>(
+                                                        Int32(rCov4[0].rounded()), Int32(rCov4[1].rounded()),
+                                                        Int32(rCov4[2].rounded()), Int32(rCov4[3].rounded())
+                                                    )
                                                 }
+
+                                                outRow32[x]     = applyOverlaysAndPack(x: x,     s1Q: Int(s1Vec[0]), s2Q: Int(s2Vec[0]), glassFillQ: Int(gfVec[0]), rimQ: Int(rmVec[0]))
+                                                outRow32[x + 1] = applyOverlaysAndPack(x: x + 1, s1Q: Int(s1Vec[1]), s2Q: Int(s2Vec[1]), glassFillQ: Int(gfVec[1]), rimQ: Int(rmVec[1]))
+                                                outRow32[x + 2] = applyOverlaysAndPack(x: x + 2, s1Q: Int(s1Vec[2]), s2Q: Int(s2Vec[2]), glassFillQ: Int(gfVec[2]), rimQ: Int(rmVec[2]))
+                                                outRow32[x + 3] = applyOverlaysAndPack(x: x + 3, s1Q: Int(s1Vec[3]), s2Q: Int(s2Vec[3]), glassFillQ: Int(gfVec[3]), rimQ: Int(rmVec[3]))
+                                                x += 4
+                                            }
+                                            while x < x1 {
+                                                let dx = abs(Float(x) + 0.5 - cx)
+                                                let s1Q = rowHasS1
+                                                    ? Int((roundedRectGaussianShadowAlpha(dx: dx, dy: dy1, innerHX: innerHX, innerHY: innerHY, radius: r, invSqrt2Sigma: invS1, maxAlpha: maxA1) * 256.0).rounded())
+                                                    : 0
+                                                let s2Q = rowHasS2
+                                                    ? Int((roundedRectGaussianShadowAlpha(dx: dx, dy: dy2, innerHX: innerHX, innerHY: innerHY, radius: r, invSqrt2Sigma: invS2, maxAlpha: maxA2) * 256.0).rounded())
+                                                    : 0
+                                                var gfQ = 0
+                                                var rmQ = 0
+                                                if rowHasGlass {
+                                                    let sdf = roundedRectSDF(dx: dx, dy: dyCard, innerHX: innerHX, innerHY: innerHY, radius: r)
+                                                    let cov = min(1.0, max(0.0, 0.5 - sdf))
+                                                    let rCov = min(1.0, max(0.0, (rimHalfW + 0.5) - abs(sdf)))
+                                                    gfQ = Int((cov * glassBaseAlpha256).rounded())
+                                                    rmQ = Int((rCov * rimMaxAlpha256).rounded())
+                                                }
+                                                outRow32[x] = applyOverlaysAndPack(x: x, s1Q: s1Q, s2Q: s2Q, glassFillQ: gfQ, rimQ: rmQ)
+                                                x += 1
                                             }
                                         }
 
-                                        let px = outRow.advanced(by: x * 4)
-                                        px[0] = UInt8(truncatingIfNeeded: b)
-                                        px[1] = UInt8(truncatingIfNeeded: g)
-                                        px[2] = UInt8(truncatingIfNeeded: rCh)
-                                        px[3] = 255
+                                        // Zone 1: Left outer margin (`0 ..< activeLeftX`) — pure integer Aurora + grain
+                                        for x in 0..<activeLeftX {
+                                            let (b, g, rC) = basePixelRGB(at: x)
+                                            outRow32[x] = packBGRA32(b, g, rC)
+                                        }
+
+                                        if constLeftX < constRightX {
+                                            // Zone 2: Left rounded-corner fringe (`activeLeftX ..< constLeftX`) — 4-wide NEON SIMD
+                                            renderFringe(from: activeLeftX, to: constLeftX)
+
+                                            // Zone 3: Theorem-exact center straight span (`constLeftX ..< constRightX`) — 1 evaluation for ~2,400 px!
+                                            let cS1Q = rowHasS1
+                                                ? Int((roundedRectGaussianShadowAlpha(dx: 0, dy: dy1, innerHX: innerHX, innerHY: innerHY, radius: r, invSqrt2Sigma: invS1, maxAlpha: maxA1) * 256.0).rounded())
+                                                : 0
+                                            let cS2Q = rowHasS2
+                                                ? Int((roundedRectGaussianShadowAlpha(dx: 0, dy: dy2, innerHX: innerHX, innerHY: innerHY, radius: r, invSqrt2Sigma: invS2, maxAlpha: maxA2) * 256.0).rounded())
+                                                : 0
+                                            var cGFQ = 0
+                                            var cRMQ = 0
+                                            if rowHasGlass {
+                                                let sdf0 = roundedRectSDF(dx: 0, dy: dyCard, innerHX: innerHX, innerHY: innerHY, radius: r)
+                                                cGFQ = Int((min(1.0, max(0.0, 0.5 - sdf0)) * glassBaseAlpha256).rounded())
+                                                cRMQ = Int((min(1.0, max(0.0, (rimHalfW + 0.5) - abs(sdf0))) * rimMaxAlpha256).rounded())
+                                            }
+                                            for x in constLeftX..<constRightX {
+                                                outRow32[x] = applyOverlaysAndPack(x: x, s1Q: cS1Q, s2Q: cS2Q, glassFillQ: cGFQ, rimQ: cRMQ)
+                                            }
+
+                                            // Zone 4: Right rounded-corner fringe (`constRightX ..< activeRightX`) — 4-wide NEON SIMD
+                                            renderFringe(from: constRightX, to: activeRightX)
+                                        } else {
+                                            renderFringe(from: activeLeftX, to: activeRightX)
+                                        }
+
+                                        // Zone 5: Right outer margin (`activeRightX ..< outW`) — pure integer Aurora + grain
+                                        for x in activeRightX..<outW {
+                                            let (b, g, rC) = basePixelRGB(at: x)
+                                            outRow32[x] = packBGRA32(b, g, rC)
+                                        }
                                     }
                                 }
                             }
 
-                            if outW * outH >= 180_000 && outH >= 32 {
-                                let chunks = min(8, max(2, outH / 64))
+                            if outW * outH >= 100_000 && outH >= 32 {
+                                let chunks = min(8, max(2, outH / 48))
                                 let rowsPerChunk = (outH + chunks - 1) / chunks
                                 DispatchQueue.concurrentPerform(iterations: chunks) { chunk in
                                     let y0 = chunk * rowsPerChunk

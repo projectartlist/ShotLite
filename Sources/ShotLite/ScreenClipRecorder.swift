@@ -199,10 +199,39 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of outputType: SCStreamOutputType) {
         guard outputType == .screen, isAcceptingFrames, sampleBuffer.isValid else { return }
-        guard let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isValid && !pts.isIndefinite else { return }
+
+        // Inspect WindowServer `SCStreamFrameInfo` hardware attachment BEFORE touching CVPixelBuffer!
+        var windowServerReportsNoDirtyPixels = false
+        if let attachmentsArray = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let info = attachmentsArray.first {
+            if let rawStatus = info[.status] as? Int,
+               let status = SCFrameStatus(rawValue: rawStatus),
+               status != .complete {
+                // `.idle` / `.blank` / `.suspended`: WindowServer confirms 0 new pixels were composited!
+                if status == .idle, format == .gif, frameCounter > 0, let first = firstPTS {
+                    let idleElapsed = CMTimeGetSeconds(CMTimeSubtract(pts, first))
+                    if idleElapsed > 0 && idleElapsed < maxDurationSeconds {
+                        gifEncoder?.noteIdleTimestamp(idleElapsed)
+                        lastPTS = pts
+                    }
+                }
+                return
+            }
+            if let dirtyDicts = info[.dirtyRects] as? [[String: Any]] {
+                let hasNonEmptyDirtyRect = dirtyDicts.contains { dict in
+                    guard let rect = CGRect(dictionaryRepresentation: dict as CFDictionary) else { return true }
+                    return !rect.isNull && !rect.isEmpty && rect.width > 0 && rect.height > 0
+                }
+                if !hasNonEmptyDirtyRect {
+                    windowServerReportsNoDirtyPixels = true
+                }
+            }
+        }
+
+        guard let srcBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
 
         if firstPTS == nil {
             firstPTS = pts
@@ -269,6 +298,13 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                     didTriggerMaxCap = true
                     onMaxDurationReached()
                 }
+                return
+            }
+
+            // Hardware zero-work bypass when WindowServer confirms 0 dirty pixels and no click/keycast overlay is active!
+            if !hasOverlays && windowServerReportsNoDirtyPixels && frameCounter > 0 {
+                encoder.noteIdleTimestamp(elapsed)
+                lastPTS = pts
                 return
             }
 

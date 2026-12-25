@@ -47,6 +47,7 @@ public final class FastPixelSampler: @unchecked Sendable {
     public let width: Int
     public let height: Int
 
+    private let retainedZeroCopyOwner: CGImage?
     private let cfData: CFData?
     private let basePtr: UnsafePointer<UInt8>?
     private let byteLength: Int
@@ -60,14 +61,24 @@ public final class FastPixelSampler: @unchecked Sendable {
         self.bytesPerRow = image.bytesPerRow
 
         if let detected = Self.detectLayout(for: image),
-           let data = image.dataProvider?.data,
-           let ptr = CFDataGetBytePtr(data) {
+           let zeroCopy = DirectPageBuffer.withZeroCopyBytes(of: image, { ($0, $1) }) {
+            self.retainedZeroCopyOwner = image
+            self.cfData = nil
+            self.basePtr = zeroCopy.0
+            self.byteLength = zeroCopy.1
+            self.layout = detected
+            self.fallbackImage = nil
+        } else if let detected = Self.detectLayout(for: image),
+                  let data = image.dataProvider?.data,
+                  let ptr = CFDataGetBytePtr(data) {
+            self.retainedZeroCopyOwner = nil
             self.cfData = data
             self.basePtr = ptr
             self.byteLength = CFDataGetLength(data)
             self.layout = detected
             self.fallbackImage = nil
         } else {
+            self.retainedZeroCopyOwner = nil
             self.cfData = nil
             self.basePtr = nil
             self.byteLength = 0

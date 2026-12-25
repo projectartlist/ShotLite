@@ -19,8 +19,19 @@ public final class DirectPageBuffer: @unchecked Sendable {
     public let requestedByteCount: Int
     public let mappedByteCount: Int
 
+    private struct ProviderSlice {
+        let basePtr: UnsafePointer<UInt8>
+        let byteCount: Int
+        let width: Int
+        let height: Int
+    }
+
+    private static let registryLock = NSLock()
+    private nonisolated(unsafe) static var providerRegistry: [UInt: ProviderSlice] = [:]
+
     private let lock = NSLock()
     private var basePtr: UnsafeMutableRawPointer?
+    private var registeredProviderKey: UInt = 0
 
     public static let kernelPageSize: Int = {
         let sz = Int(getpagesize())
@@ -70,8 +81,16 @@ public final class DirectPageBuffer: @unchecked Sendable {
             return
         }
         basePtr = nil
+        let key = registeredProviderKey
+        registeredProviderKey = 0
         let len = mappedByteCount
         lock.unlock()
+
+        if key != 0 {
+            Self.registryLock.lock()
+            Self.providerRegistry.removeValue(forKey: key)
+            Self.registryLock.unlock()
+        }
 
         _ = munmap(ptr, len)
     }
@@ -133,6 +152,20 @@ public final class DirectPageBuffer: @unchecked Sendable {
             return nil
         }
 
+        let providerKey = UInt(bitPattern: Unmanaged.passUnretained(provider).toOpaque())
+        lock.lock()
+        registeredProviderKey = providerKey
+        lock.unlock()
+
+        Self.registryLock.lock()
+        Self.providerRegistry[providerKey] = ProviderSlice(
+            basePtr: ptr.assumingMemoryBound(to: UInt8.self),
+            byteCount: needed,
+            width: width,
+            height: height
+        )
+        Self.registryLock.unlock()
+
         return CGImage(
             width: width,
             height: height,
@@ -165,6 +198,29 @@ public final class DirectPageBuffer: @unchecked Sendable {
             options: .storageModeShared,
             deallocator: nil
         )
+    }
+
+    /// Invokes `body` with a true zero-copy pointer into `image`'s underlying `DirectPageBuffer` `mmap` pages
+    /// whenever `image` is an uncropped `DirectPageBuffer` / `DirectPageCanvas` `CGImage`.
+    /// Completely avoids `CGDataProviderCopyData` (`image.dataProvider?.data`), which would otherwise `malloc`
+    /// a multi-megabyte `CFData` copy into `libmalloc`'s `MALLOC_LARGE_CACHE`!
+    public static func withZeroCopyBytes<R>(
+        of image: CGImage,
+        _ body: (UnsafePointer<UInt8>, Int) -> R
+    ) -> R? {
+        guard let provider = image.dataProvider else { return nil }
+        let key = UInt(bitPattern: Unmanaged.passUnretained(provider).toOpaque())
+        registryLock.lock()
+        guard let slice = providerRegistry[key],
+              slice.width == image.width,
+              slice.height == image.height else {
+            registryLock.unlock()
+            return nil
+        }
+        registryLock.unlock()
+        return withExtendedLifetime(image) {
+            body(slice.basePtr, slice.byteCount)
+        }
     }
 
     deinit {

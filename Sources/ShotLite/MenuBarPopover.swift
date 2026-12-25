@@ -38,6 +38,7 @@ final class MenuBarPopoverController: NSObject, NSWindowDelegate {
     private var lastActiveHotKeys: Int = 0
     private var lastTotalHotKeys: Int = 0
     private var lastCallbacks: Callbacks?
+    var onClosed: (() -> Void)?
 
     var isOpen: Bool { panel != nil }
 
@@ -196,6 +197,9 @@ final class MenuBarPopoverController: NSObject, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                 MemoryStats.reclaimUnusedMemory()
             }
+            let closedCb = onClosed
+            onClosed = nil
+            closedCb?()
         }
     }
 

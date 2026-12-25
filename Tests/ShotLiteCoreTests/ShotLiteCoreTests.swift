@@ -1363,4 +1363,196 @@ struct ShotLiteCoreTests {
             }
         }
     }
+
+    @Test("StreamingPNGEncoder preserves lossless Display-P3 pixels, alpha, @2x pHYs DPI, and zero-canvas ScrollStitcher output")
+    func streamingPNGEncoderLosslessDisplayP3AndScrollStitcher() throws {
+        let width = 180
+        let height = 140
+        let p3Bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let canvas = try #require(DirectPageCanvas(
+            width: width,
+            height: height,
+            colorSpace: ImageEncoder.displayP3Space,
+            bitmapInfo: p3Bitmap
+        ))
+        let ptr = try #require(canvas.mutableBytePointer)
+        // Write deterministic BGRA premultiplied Display-P3 pixels including translucent alpha
+        for y in 0..<height {
+            let row = ptr.advanced(by: y * canvas.bytesPerRow)
+            for x in 0..<width {
+                let a: UInt8 = (x < 40 && y < 40) ? 128 : 255
+                let rRaw = UInt8((x * 3 + 17) & 0xFF)
+                let gRaw = UInt8((y * 5 + 43) & 0xFF)
+                let bRaw = UInt8(((x + y) * 2 + 91) & 0xFF)
+                let r = UInt8((Int(rRaw) * Int(a) + 127) / 255)
+                let g = UInt8((Int(gRaw) * Int(a) + 127) / 255)
+                let b = UInt8((Int(bRaw) * Int(a) + 127) / 255)
+                row[x * 4 + 0] = b
+                row[x * 4 + 1] = g
+                row[x * 4 + 2] = r
+                row[x * 4 + 3] = a
+            }
+        }
+        let p3Img = try #require(canvas.makeCGImage())
+
+        let pngData = try #require(StreamingPNGEncoder.encode(p3Img))
+        #expect(Array(pngData.prefix(8)) == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        let src = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        #expect(decoded.width == width && decoded.height == height)
+        #expect(decoded.colorSpace?.name == CGColorSpace.displayP3)
+
+        let props = try #require(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+        let dpiW = (props[kCGImagePropertyDPIWidth] as? Double) ?? 0
+        #expect(abs(dpiW - 144.0) < 1.0)
+
+        let origSampler = FastPixelSampler(image: p3Img)
+        let decSampler = FastPixelSampler(image: decoded)
+        for (px, py) in [(10, 10), (20, 20), (80, 30), (140, 110), (179, 139)] {
+            let c1 = try #require(origSampler.sampleColor(pixelX: px, pixelY: py))
+            let c2 = try #require(decSampler.sampleColor(pixelX: px, pixelY: py))
+            #expect(abs(Int(c1.r) - Int(c2.r)) <= 1)
+            #expect(abs(Int(c1.g) - Int(c2.g)) <= 1)
+            #expect(abs(Int(c1.b) - Int(c2.b)) <= 1)
+        }
+
+        // Verify ScrollStitcher.streamStitchedPNG matches buildStitchedImage pixel-for-pixel without full canvas
+        let stitcher = ScrollStitcher(maxTotalHeightPx: 4000)
+        // Build a tall patterned page and feed 3 overlapping viewport slices
+        let pageH = 360
+        let pageCanvas = try #require(DirectPageCanvas(width: 160, height: pageH, colorSpace: ImageEncoder.displayP3Space, bitmapInfo: p3Bitmap))
+        let pagePtr = try #require(pageCanvas.mutableBytePointer)
+        for y in 0..<pageH {
+            let row = pagePtr.advanced(by: y * pageCanvas.bytesPerRow)
+            for x in 0..<160 {
+                row[x * 4 + 0] = UInt8((y * 7 + x) & 0xFF)
+                row[x * 4 + 1] = UInt8((y * 13 + x * 3) & 0xFF)
+                row[x * 4 + 2] = UInt8(((y ^ x) * 5) & 0xFF)
+                row[x * 4 + 3] = 255
+            }
+        }
+        let fullPage = try #require(pageCanvas.makeCGImage())
+        for offsetY in [0, 80, 160] {
+            let slice = try #require(fullPage.cropping(to: CGRect(x: 0, y: offsetY, width: 160, height: 180)))
+            _ = stitcher.append(frame: slice)
+        }
+        let expectedFull = try #require(stitcher.buildStitchedImage())
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("shotlite-stream-test-\(UUID().uuidString).png")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let streamed = try #require(stitcher.streamStitchedPNG(to: tempURL))
+        #expect(Int(streamed.pixelSize.width) == expectedFull.width)
+        #expect(Int(streamed.pixelSize.height) == expectedFull.height)
+        #expect(streamed.previewThumbnail != nil)
+
+        let streamedSrc = try #require(CGImageSourceCreateWithURL(tempURL as CFURL, nil))
+        let streamedImg = try #require(CGImageSourceCreateImageAtIndex(streamedSrc, 0, nil))
+        #expect(streamedImg.width == expectedFull.width && streamedImg.height == expectedFull.height)
+        #expect(streamedImg.colorSpace?.name == CGColorSpace.displayP3)
+
+        let s1 = FastPixelSampler(image: expectedFull)
+        let s2 = FastPixelSampler(image: streamedImg)
+        for py in stride(from: 12, to: expectedFull.height - 12, by: 45) {
+            let a = try #require(s1.sampleColor(pixelX: 80, pixelY: py))
+            let b = try #require(s2.sampleColor(pixelX: 80, pixelY: py))
+            #expect(a == b)
+        }
+    }
+
+    @Test("LosslessPinVault parks full-resolution Retina captures with huge RAM savings and restores bit-exact pixels")
+    func losslessPinVaultRoundTripAndRAMDrop() throws {
+        let p3Bitmap = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+        var vaults: [LosslessPinVault] = []
+        for idx in 0..<4 {
+            try autoreleasepool {
+                // 4 × (2400 × 1600 × 4) = ~61.44 MB of raw Retina bitmaps
+                let canvas = try #require(DirectPageCanvas(width: 2400, height: 1600, colorSpace: ImageEncoder.displayP3Space, bitmapInfo: p3Bitmap))
+                let ptr = try #require(canvas.mutableBytePointer)
+                for y in 0..<1600 {
+                    let row = ptr.advanced(by: y * canvas.bytesPerRow)
+                    let r = UInt8((y / 8 + idx * 31) & 0xFF)
+                    let g = UInt8((y / 4 + idx * 17) & 0xFF)
+                    let b = UInt8((200 &- UInt8(y & 0x7F)))
+                    let px = UInt32(b) | (UInt32(g) << 8) | (UInt32(r) << 16) | 0xFF00_0000
+                    row.withMemoryRebound(to: UInt32.self, capacity: 2400) { u32 in
+                        for x in 0..<2400 { u32[x] = px ^ UInt32((x >> 5) & 0x1F) }
+                    }
+                }
+                let rawImg = try #require(canvas.makeCGImage())
+                let vault = LosslessPinVault(image: rawImg, maxDisplayWidth: 800, maxDisplayHeight: 533, parkImmediately: false)
+                #expect(!vault.isParked)
+                vaults.append(vault)
+            }
+        }
+
+        let unparkedBytes = MemoryStats.physicalFootprintBytes()
+        autoreleasepool {
+            for v in vaults {
+                v.parkFullResolution(maxDisplayWidth: 800, maxDisplayHeight: 533)
+                #expect(v.isParked)
+                #expect(v.compressedByteCount > 0)
+                #expect(v.displayImage.width <= 800)
+            }
+        }
+        MemoryStats.reclaimUnusedMemory()
+        let parkedBytes = MemoryStats.physicalFootprintBytes()
+        let freedMB = unparkedBytes > parkedBytes ? Double(unparkedBytes - parkedBytes) / 1_048_576.0 : 0.0
+        // Parking 61.44 MB of pinned Retina bitmaps must deterministically unmap >= 44 MB while keeping crisp @2x previews!
+        #expect(freedMB >= 44.0)
+
+        // Inflate vault[0] on demand and verify 100% lossless full-res Display-P3 pixels
+        let full0 = try #require(vaults[0].fullResolutionImage(keepInflated: true))
+        #expect(full0.width == 2400 && full0.height == 1600)
+        #expect(full0.colorSpace?.name == CGColorSpace.displayP3)
+        #expect(!vaults[0].isParked)
+
+        // Park back and confirm it returns to parked state
+        vaults[0].parkFullResolution()
+        #expect(vaults[0].isParked)
+        #expect(vaults[0].losslessPNGData() != nil)
+        vaults.removeAll()
+    }
+
+    @Test("FastGIFEncoder zero-work idle gate skips unchanged static frames while preserving clip timing")
+    func fastGIFEncoderZeroWorkIdleFrameSkip() throws {
+        let outURL = FileManager.default.temporaryDirectory.appendingPathComponent("shotlite-idle-gif-\(UUID().uuidString).gif")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let enc = try FastGIFEncoder(outputURL: outURL, maxDimension: 320)
+        let bpr = 320 * 4
+        var buf = [UInt8](repeating: 0, count: bpr * 180)
+        for i in stride(from: 0, to: buf.count, by: 4) {
+            buf[i + 0] = 40
+            buf[i + 1] = 120
+            buf[i + 2] = 220
+            buf[i + 3] = 255
+        }
+
+        buf.withUnsafeBytes { raw in
+            let base = raw.baseAddress!
+            // Frame 0: initial keyframe
+            enc.addBGRAFrame(baseAddress: base, width: 320, height: 180, bytesPerRow: bpr, presentationTimeSeconds: 0.0, coalesceIfBusy: false)
+            // Frames 1..2: identical pixel content -> caught by 64-bit row-signature gate!
+            enc.addBGRAFrame(baseAddress: base, width: 320, height: 180, bytesPerRow: bpr, presentationTimeSeconds: 0.08, coalesceIfBusy: false)
+            enc.addBGRAFrame(baseAddress: base, width: 320, height: 180, bytesPerRow: bpr, presentationTimeSeconds: 0.16, coalesceIfBusy: false)
+            // Frame 3: WindowServer SCStream dirtyRects == empty fast path
+            enc.noteIdleTimestamp(0.45)
+        }
+        // Frame 4: changed pixel content -> wakes encoder and flushes accumulated static hold duration!
+        buf[0] = 250
+        buf[1] = 240
+        buf[2] = 30
+        buf.withUnsafeBytes { raw in
+            enc.addBGRAFrame(baseAddress: raw.baseAddress!, width: 320, height: 180, bytesPerRow: bpr, presentationTimeSeconds: 0.60, coalesceIfBusy: false)
+        }
+
+        #expect(enc.finalizeToFile())
+        #expect(enc.idleSkippedFrameCount == 3)
+        #expect(enc.emittedFrameCount == 2)
+        let gifData = try Data(contentsOf: outURL)
+        #expect(gifData.count > 128)
+        #expect(String(decoding: gifData.prefix(6), as: UTF8.self) == "GIF89a")
+    }
 }

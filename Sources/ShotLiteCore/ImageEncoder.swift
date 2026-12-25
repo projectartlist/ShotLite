@@ -122,12 +122,11 @@ public enum ImageEncoder {
         let srcH = image.height
         guard srcW > 0, srcH > 0, dstWidth > 0, dstHeight > 0, dstBytesPerRow >= dstWidth * 4 else { return false }
 
-        if isDirectBGRA8888(image),
-           let cfData = image.dataProvider?.data,
-           let srcPtr = CFDataGetBytePtr(cfData) {
+        if isDirectBGRA8888(image) {
             let srcBPR = image.bytesPerRow
             let minBytes = (srcH - 1) * srcBPR + srcW * 4
-            if CFDataGetLength(cfData) >= minBytes {
+            let scaledZeroCopy = DirectPageBuffer.withZeroCopyBytes(of: image) { srcPtr, totalLen -> Bool in
+                guard totalLen >= minBytes else { return false }
                 if srcW == dstWidth && srcH == dstHeight {
                     let rowBytes = dstWidth * 4
                     if srcBPR == dstBytesPerRow && srcBPR == rowBytes {
@@ -153,9 +152,10 @@ public enum ImageEncoder {
                     rowBytes: dstBytesPerRow
                 )
                 let flags = vImage_Flags(highQualityLanczos ? kvImageHighQualityResampling : kvImageNoFlags)
-                if vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, flags) == kvImageNoError {
-                    return true
-                }
+                return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, flags) == kvImageNoError
+            }
+            if scaledZeroCopy == true {
+                return true
             }
         }
 
@@ -205,59 +205,80 @@ public enum ImageEncoder {
             return fullImage.cropping(to: clamped) ?? fullImage
         }
 
-        // Fast direct-memcpy extraction for any 32-bit 8-bpc image (preserves exact Display P3 color space & bitmapInfo!)
+        // Fast zero-copy memcpy extraction when fullImage is backed by DirectPageBuffer (avoids 30-60 MB CGDataProviderCopyData malloc!)
         if fullImage.bitsPerComponent == 8,
-           fullImage.bitsPerPixel == 32,
-           let cfData = fullImage.dataProvider?.data,
-           let srcPtr = CFDataGetBytePtr(cfData) {
+           fullImage.bitsPerPixel == 32 {
             let srcBPR = fullImage.bytesPerRow
             let lastNeededOffset = (cropY + cropH - 1) * srcBPR + (cropX + cropW) * 4
-            if CFDataGetLength(cfData) >= lastNeededOffset {
+            if let maybeCompact = DirectPageBuffer.withZeroCopyBytes(of: fullImage, { srcPtr, totalLen -> CGImage? in
+                guard totalLen >= lastNeededOffset else { return nil }
                 let dstBPR = cropW * 4
                 let totalBytes = dstBPR * cropH
-                if let pageBuf = DirectPageBuffer(byteCount: totalBytes),
-                   let dstBase = pageBuf.mutableRawPointer {
-                    let colByteOffset = cropX * 4
-                    for row in 0..<cropH {
-                        let srcRow = srcPtr.advanced(by: (cropY + row) * srcBPR + colByteOffset)
-                        memcpy(dstBase.advanced(by: row * dstBPR), srcRow, dstBPR)
-                    }
-                    if let compact = pageBuf.consumeIntoCGImage(
-                        width: cropW,
-                        height: cropH,
-                        bytesPerRow: dstBPR,
-                        colorSpace: preferredRGBColorSpace(for: fullImage),
-                        bitmapInfo: fullImage.bitmapInfo,
-                        shouldInterpolate: fullImage.shouldInterpolate,
-                        intent: fullImage.renderingIntent
-                    ) {
-                        return compact
-                    }
+                guard let pageBuf = DirectPageBuffer(byteCount: totalBytes),
+                      let dstBase = pageBuf.mutableRawPointer else {
+                    return nil
                 }
+                let colByteOffset = cropX * 4
+                for row in 0..<cropH {
+                    let srcRow = srcPtr.advanced(by: (cropY + row) * srcBPR + colByteOffset)
+                    memcpy(dstBase.advanced(by: row * dstBPR), srcRow, dstBPR)
+                }
+                return pageBuf.consumeIntoCGImage(
+                    width: cropW,
+                    height: cropH,
+                    bytesPerRow: dstBPR,
+                    colorSpace: preferredRGBColorSpace(for: fullImage),
+                    bitmapInfo: fullImage.bitmapInfo,
+                    shouldInterpolate: fullImage.shouldInterpolate,
+                    intent: fullImage.renderingIntent
+                )
+            }), let compact = maybeCompact {
+                return compact
             }
         }
 
-        // Fallback via DirectPageCanvas for non-32-bit sources (zero-copy CGImage + instant munmap)
+        // Zero-copy-provider fallback via DirectPageBuffer (`cropW * 4` compact row stride + instant `munmap`,
+        // without calling `CGDataProviderCopyData` on large IOSurface / ScreenCaptureKit fullscreen captures!)
         guard let sub = fullImage.cropping(to: clamped) else { return fullImage }
         let cs = preferredRGBColorSpace(for: fullImage)
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let canvas = DirectPageCanvas(width: cropW, height: cropH, colorSpace: cs, bitmapInfo: bitmapInfo),
-              let ctx = canvas.context else {
+        let compactBPR = cropW * 4
+        guard let pageBuf = DirectPageBuffer(byteCount: compactBPR * cropH),
+              let ptr = pageBuf.mutableRawPointer,
+              let ctx = CGContext(
+                  data: ptr,
+                  width: cropW,
+                  height: cropH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: compactBPR,
+                  space: cs,
+                  bitmapInfo: bitmapInfo
+              ) else {
             return sub
         }
         ctx.interpolationQuality = .none
         ctx.draw(sub, in: CGRect(x: 0, y: 0, width: cropW, height: cropH))
-        return canvas.makeCGImage() ?? sub
+        return pageBuf.consumeIntoCGImage(
+            width: cropW,
+            height: cropH,
+            bytesPerRow: compactBPR,
+            colorSpace: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo)
+        ) ?? sub
     }
 
-    /// Encodes a `CGImage` directly via `CGImageDestination` inside an `autoreleasepool`
-    /// while preserving native Wide-Gamut Display P3 ICC profiles.
+    /// Encodes a `CGImage` losslessly (via zero-duplication `StreamingPNGEncoder` for PNG, or `CGImageDestination` for JPEG)
+    /// inside an `autoreleasepool` while preserving native Wide-Gamut Display P3 ICC profiles.
     public static func encode(
         _ image: CGImage,
         format: ImageFormat,
         jpegQuality: CGFloat = 0.92
     ) -> Data? {
         autoreleasepool {
+            if format == .png, let streamed = StreamingPNGEncoder.encode(image) {
+                return streamed
+            }
+
             let data = NSMutableData()
             let uti = format.utType.identifier as CFString
             guard let destination = CGImageDestinationCreateWithData(data, uti, 1, nil) else {
@@ -277,6 +298,29 @@ public enum ImageEncoder {
                 return nil
             }
             return data as Data
+        }
+    }
+
+    /// Streams an encoded image directly to `outputURL` without buffering full pixel copies in `libmalloc`.
+    public static func encodeToFile(
+        _ image: CGImage,
+        outputURL: URL,
+        format: ImageFormat,
+        jpegQuality: CGFloat = 0.92
+    ) -> Bool {
+        autoreleasepool {
+            if format == .png, StreamingPNGEncoder.encodeToFile(image, outputURL: outputURL) {
+                return true
+            }
+            guard let data = encode(image, format: format, jpegQuality: jpegQuality) else {
+                return false
+            }
+            do {
+                try data.write(to: outputURL, options: .atomic)
+                return true
+            } catch {
+                return false
+            }
         }
     }
 

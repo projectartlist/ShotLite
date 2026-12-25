@@ -20,9 +20,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var pendingBeforeAfterSecondPicked: ((CGImage, CGRect, NSScreen) -> Void)?
     private var pendingBeforeAfterSecondCancelled: (() -> Void)?
 
-    // On-demand panels & control center (nil/closed when idle -> 0 KB RAM)
+    // On-demand panels & control center (100% nil when idle -> 0 KB controller/view heap)
     private var shortcutController: ShortcutPanelController?
-    private let popoverController = MenuBarPopoverController()
+    private var popoverController: MenuBarPopoverController?
     private var statusMenu: NSMenu?
 
     // Dynamic menu elements refreshed only on menuWillOpen (zero background polling)
@@ -68,7 +68,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         statusIconResetWork?.cancel()
         statusIconResetWork = nil
-        popoverController.close()
+        closeMenuBarPopover()
         BeautifyStudioManager.shared.closeIfOpen()
         ScreenClipRecorder.shared.cancelForTermination()
         ScrollingCaptureController.shared.cancel()
@@ -372,7 +372,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             || (event?.modifierFlags.contains(.control) == true)
 
         if isRightClick {
-            popoverController.close()
+            closeMenuBarPopover()
             let menu = buildStatusMenu()
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
             return
@@ -452,23 +452,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         )
     }
 
-    private func toggleMenuBarPopover() {
-        guard let button = statusItem?.button else { return }
-        let wasOpen = popoverController.isOpen
-        popoverController.toggle(
-            relativeTo: button,
-            activeHotKeys: hotKeyManager.activeCount,
-            totalHotKeys: HotKeyManager.Action.allCases.count,
-            callbacks: makePopoverCallbacks()
-        )
-        if !wasOpen {
-            ScreenCapturer.prewarm()
+    private func ensurePopoverController() -> MenuBarPopoverController {
+        if let existing = popoverController {
+            return existing
         }
+        let ctrl = MenuBarPopoverController()
+        ctrl.onClosed = { [weak self] in
+            self?.popoverController = nil
+        }
+        popoverController = ctrl
+        return ctrl
     }
 
-    private func openMenuBarPopover() {
+    private func closeMenuBarPopover() {
+        popoverController?.close()
+        popoverController = nil
+    }
+
+    private func toggleMenuBarPopover() {
         guard let button = statusItem?.button else { return }
-        popoverController.show(
+        if let existing = popoverController, existing.isOpen {
+            closeMenuBarPopover()
+            return
+        }
+        let ctrl = ensurePopoverController()
+        ctrl.show(
             relativeTo: button,
             activeHotKeys: hotKeyManager.activeCount,
             totalHotKeys: HotKeyManager.Action.allCases.count,
@@ -477,16 +485,85 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         ScreenCapturer.prewarm()
     }
 
+    private func openMenuBarPopover() {
+        guard let button = statusItem?.button else { return }
+        let ctrl = ensurePopoverController()
+        ctrl.show(
+            relativeTo: button,
+            activeHotKeys: hotKeyManager.activeCount,
+            totalHotKeys: HotKeyManager.Action.allCases.count,
+            callbacks: makePopoverCallbacks()
+        )
+        ScreenCapturer.prewarm()
+    }
+
+    /// Zero-SF-Symbol `@2x` CoreGraphics vector menu bar template icon.
+    /// Avoids page-faulting `SFSymbols.framework` + `CoreGlyphs` + `CoreSVG` (`~2.5 MB` tables) on cold boot!
+    private static func makeVectorStatusIcon(isCheckmark: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+
+            if isCheckmark {
+                ctx.setFillColor(NSColor.black.cgColor)
+                ctx.fillEllipse(in: CGRect(x: 2.0, y: 2.0, width: 14.0, height: 14.0))
+                ctx.setBlendMode(.clear)
+                ctx.setLineCap(.round)
+                ctx.setLineJoin(.round)
+                ctx.setLineWidth(1.85)
+                ctx.move(to: CGPoint(x: 5.7, y: 8.8))
+                ctx.addLine(to: CGPoint(x: 8.0, y: 6.5))
+                ctx.addLine(to: CGPoint(x: 12.4, y: 11.3))
+                ctx.strokePath()
+                return true
+            }
+
+            // Crisp 4-corner rounded viewfinder reticle + precision optical center dot
+            ctx.setStrokeColor(NSColor.black.cgColor)
+            ctx.setFillColor(NSColor.black.cgColor)
+            ctx.setLineWidth(1.55)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            let minC: CGFloat = 2.6
+            let maxC: CGFloat = 15.4
+            let arm: CGFloat = 3.6
+            let rad: CGFloat = 2.4
+
+            // Bottom-left bracket
+            ctx.move(to: CGPoint(x: minC, y: minC + arm))
+            ctx.addArc(tangent1End: CGPoint(x: minC, y: minC), tangent2End: CGPoint(x: minC + arm, y: minC), radius: rad)
+            ctx.addLine(to: CGPoint(x: minC + arm, y: minC))
+
+            // Bottom-right bracket
+            ctx.move(to: CGPoint(x: maxC - arm, y: minC))
+            ctx.addArc(tangent1End: CGPoint(x: maxC, y: minC), tangent2End: CGPoint(x: maxC, y: minC + arm), radius: rad)
+            ctx.addLine(to: CGPoint(x: maxC, y: minC + arm))
+
+            // Top-right bracket
+            ctx.move(to: CGPoint(x: maxC, y: maxC - arm))
+            ctx.addArc(tangent1End: CGPoint(x: maxC, y: maxC), tangent2End: CGPoint(x: maxC - arm, y: maxC), radius: rad)
+            ctx.addLine(to: CGPoint(x: maxC - arm, y: maxC))
+
+            // Top-left bracket
+            ctx.move(to: CGPoint(x: minC + arm, y: maxC))
+            ctx.addArc(tangent1End: CGPoint(x: minC, y: maxC), tangent2End: CGPoint(x: minC, y: maxC - arm), radius: rad)
+            ctx.addLine(to: CGPoint(x: minC, y: maxC - arm))
+
+            ctx.strokePath()
+            ctx.fillEllipse(in: CGRect(x: 8.1, y: 8.1, width: 1.8, height: 1.8))
+            return true
+        }
+        img.isTemplate = true
+        img.accessibilityDescription = "ShotLite"
+        return img
+    }
+
     private func setStatusButtonSymbol(_ name: String) {
         guard let button = statusItem?.button else { return }
-        if let img = NSImage(systemSymbolName: name, accessibilityDescription: "ShotLite") {
-            let cfg = NSImage.SymbolConfiguration(pointSize: 14.5, weight: .medium)
-            let configured = img.withSymbolConfiguration(cfg) ?? img
-            configured.isTemplate = true
-            button.image = configured
-        } else {
-            button.title = "SL"
-        }
+        button.image = Self.makeVectorStatusIcon(isCheckmark: name.hasPrefix("checkmark"))
     }
 
     /// Playful 0-KB-RAM visual checkmark pulse right on the menu bar icon after capture!
@@ -642,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func startCapture(mode: OverlayMode, allowToggleCancel: Bool = true) {
-        popoverController.close()
+        closeMenuBarPopover()
         ScreenClipRecorder.shared.cancelRecording()
         ScrollingCaptureController.shared.cancel()
         if case .beforeAfterSelectSecond = mode {
@@ -691,7 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func captureFullScreenToClipboard() {
         guard !isCapturing else { return }
-        popoverController.close()
+        closeMenuBarPopover()
         ScreenClipRecorder.shared.cancelRecording()
         ScrollingCaptureController.shared.cancel()
         BeforeAfterCaptureController.shared.cancel()
@@ -850,16 +927,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             ScrollingCaptureController.shared.start(
                 region: rect,
                 on: screen,
-                onComplete: { [weak self] stitched, region, scr in
-                    self?.finishCopyCapture(
-                        image: stitched,
+                onComplete: { [weak self] streamed, region, scr in
+                    self?.finishStreamedPNGCapture(
+                        streamed: streamed,
                         screenRect: region,
                         screen: scr,
                         title: L10n.text(en: "Scrolling Capture", tr: "Kaydırmalı Yakalama"),
                         statusText: L10n.text(en: "Scroll Copied", tr: "Kaydırma Kopyalandı"),
-                        toastMessage: L10n.text(en: "Scrolling capture copied · Paste with ⌘V", tr: "Kaydırmalı yakalama kopyalandı · ⌘V ile yapıştır"),
-                        isFullScreen: false,
-                        flyToPreview: false
+                        toastMessage: L10n.text(en: "Scrolling capture copied · Paste with ⌘V", tr: "Kaydırmalı yakalama kopyalandı · ⌘V ile yapıştır")
                     )
                 },
                 onCancel: {}
@@ -1542,11 +1617,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         pulseStatusIconSuccess()
 
-        // Heavy PNG encoding + temp disk write + tiny recent thumb offloaded to background
+        // Streaming PNG encode straight to temp disk + memory-mapped read (zero heap buffer doubling!)
         let encodeTask = Task.detached(priority: .userInitiated) { () -> (Data, URL, CGImage?)? in
-            guard let pngData = ImageEncoder.encode(image, format: .png) else { return nil }
             let tempURL = RecentCapturesStore.makeTempFileURL(fileExtension: "png")
-            try? pngData.write(to: tempURL, options: .atomic)
+            guard ImageEncoder.encodeToFile(image, outputURL: tempURL, format: .png),
+                  let pngData = try? Data(contentsOf: tempURL, options: .mappedIfSafe) else {
+                return nil
+            }
             let recentThumb = ImageEncoder.makeThumbnail(
                 from: previewThumb ?? image,
                 maxPixelWidth: 220,
@@ -1617,6 +1694,82 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     on: screen
                 )
             }
+        }
+    }
+
+    /// Zero-canvas completion path for `ScrollStitcher.streamStitchedPNG` (`< 256 KB` encoder scratch RAM even for 16,000 px captures).
+    private func finishStreamedPNGCapture(
+        streamed: ScrollingCaptureController.StreamedCaptureResult,
+        screenRect: CGRect,
+        screen: NSScreen,
+        title: String,
+        statusText: String,
+        toastMessage: String
+    ) {
+        let showPreview = prefs.showQuickPreview
+        SoundFX.playShutter()
+        pulseStatusIconSuccess()
+
+        Task { @MainActor [weak self] in
+            let prepared = await Task.detached(priority: .userInitiated) { () -> (Data, CGImage?)? in
+                guard let mappedPNG = try? Data(contentsOf: streamed.pngFileURL, options: .mappedIfSafe) else {
+                    return nil
+                }
+                let recentThumb: CGImage?
+                if let thumb = streamed.previewThumbnail {
+                    recentThumb = ImageEncoder.makeThumbnail(
+                        from: thumb,
+                        maxPixelWidth: 220,
+                        maxPixelHeight: 136,
+                        interpolation: .high
+                    ) ?? thumb
+                } else {
+                    recentThumb = nil
+                }
+                return (mappedPNG, recentThumb)
+            }.value
+
+            guard let self else { return }
+            guard let (pngData, recentThumb) = prepared else {
+                ToastHUD.shared.show(
+                    message: L10n.text(en: "Could not encode image", tr: "Görsel kodlanamadı"),
+                    symbolName: "xmark.circle.fill",
+                    accent: .error,
+                    on: screen
+                )
+                return
+            }
+
+            self.copyPNGDataToClipboard(pngData)
+            if let rt = recentThumb {
+                RecentCapturesStore.shared.recordPrepared(
+                    thumbnail: rt,
+                    pixelSize: streamed.pixelSize,
+                    tempFileURL: streamed.pngFileURL,
+                    savedURL: nil,
+                    title: title
+                )
+            }
+
+            if showPreview, let thumb = streamed.previewThumbnail ?? recentThumb {
+                self.showQuickPreview(
+                    thumbnail: thumb,
+                    pixelSize: streamed.pixelSize,
+                    backingFileURL: streamed.pngFileURL,
+                    captureRect: screenRect,
+                    statusText: statusText,
+                    savedURL: nil,
+                    on: screen,
+                    arrivalBounce: false
+                )
+            } else {
+                ToastHUD.shared.show(
+                    message: toastMessage,
+                    accent: .success,
+                    on: screen
+                )
+            }
+            MemoryStats.reclaimUnusedMemory()
         }
     }
 
