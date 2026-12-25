@@ -1179,4 +1179,118 @@ struct ShotLiteCoreTests {
         #expect(m.widthPx == 110)
         #expect(m.heightPx == 74)
     }
+
+    @Test("FastGIFEncoder Apple Silicon Metal Compute shader matches CPU bit-for-bit and streams to disk file")
+    func fastGIFEncoderMetalComputeMatchesCPUAndStreamsToDiskFile() throws {
+        let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+
+        func makeGradientFrame(step: Int, altScene: Bool) throws -> CGImage {
+            let w = 280, h = 180
+            let ctx = try #require(
+                CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: bitmapInfo)
+            )
+            let c0: [CGFloat] = altScene ? [0.88, 0.24, 0.14, 1.0] : [0.07, 0.11, 0.22, 1.0]
+            let c1: [CGFloat] = altScene ? [0.96, 0.78, 0.18, 1.0] : [0.16, 0.64, 0.88, 1.0]
+            let grad = try #require(CGGradient(
+                colorSpace: cs,
+                colorComponents: c0 + c1,
+                locations: [0.0, 1.0],
+                count: 2
+            ))
+            ctx.drawLinearGradient(grad, start: .zero, end: CGPoint(x: w, y: h), options: [])
+            ctx.setFillColor(CGColor(colorSpace: cs, components: [0.95, 0.96, 0.98, 1.0])!)
+            ctx.fill(CGRect(x: 24 + step * 18, y: 46, width: 64, height: 44))
+            return try #require(ctx.makeImage())
+        }
+
+        let frames = try [
+            makeGradientFrame(step: 0, altScene: false),
+            makeGradientFrame(step: 1, altScene: false),
+            makeGradientFrame(step: 2, altScene: true),
+        ]
+
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shotlite-metal-gif-\(UUID().uuidString).gif")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        // 1. Force Metal Compute GPU kernel (`metalPixelThreshold: 1`) streaming directly to disk (`outputURL: tempURL`)
+        let gpuEnc = try FastGIFEncoder(outputURL: tempURL, maxDimension: 280, metalPixelThreshold: 1)
+        for (idx, f) in frames.enumerated() {
+            gpuEnc.addFrame(f, presentationTimeSeconds: Double(idx) * 0.08, coalesceIfBusy: false)
+        }
+        #expect(gpuEnc.finalizeToFile(trailingFrameDuration: 0.08))
+        #expect(gpuEnc.emittedFrameCount == 3)
+        if FastGIFEncoder.isMetalComputeAvailable {
+            #expect(gpuEnc.metalDispatchedFrameCount == 3)
+        }
+
+        // 2. Force CPU reference kernel (`metalPixelThreshold: Int.max`) in-memory
+        let cpuEnc = try FastGIFEncoder(outputURL: nil, maxDimension: 280, metalPixelThreshold: Int.max)
+        for (idx, f) in frames.enumerated() {
+            cpuEnc.addFrame(f, presentationTimeSeconds: Double(idx) * 0.08, coalesceIfBusy: false)
+        }
+        let cpuData = try #require(cpuEnc.finalize(trailingFrameDuration: 0.08))
+        #expect(cpuEnc.metalDispatchedFrameCount == 0)
+
+        // Compare raw GIF89a output bytes — GPU kernel and CPU kernel implement the exact same integer math!
+        let gpuDiskData = try Data(contentsOf: tempURL)
+        #expect(gpuDiskData == cpuData)
+    }
+
+    @Test("FastGIFEncoder async 4-slot producer-consumer handles 4K BGRA bursts and clean mid-stream cancel")
+    func fastGIFEncoderAsyncProducerConsumer4KBurstAndCancel() throws {
+        let srcW = 3840
+        let srcH = 2160
+        let srcBPR = srcW * 4
+        var raw4K = [UInt8](repeating: 28, count: srcBPR * srcH)
+        // Paint bright moving horizontal band cheaply into 4K buffer
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shotlite-4k-stream-\(UUID().uuidString).gif")
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let enc = try FastGIFEncoder(outputURL: tempURL, maxDimension: 1280, metalPixelThreshold: 65_536)
+        raw4K.withUnsafeMutableBytes { rawBuf in
+            let ptr = rawBuf.baseAddress!.assumingMemoryBound(to: UInt8.self)
+            for i in 0..<12 {
+                let bandRow = (120 + i * 90) * srcBPR
+                memset(ptr.advanced(by: bandRow), Int32(60 + i * 15), srcBPR * 24)
+                enc.addBGRAFrame(
+                    baseAddress: rawBuf.baseAddress!,
+                    width: srcW,
+                    height: srcH,
+                    bytesPerRow: srcBPR,
+                    presentationTimeSeconds: Double(i) * 0.04,
+                    coalesceIfBusy: true
+                )
+            }
+        }
+
+        #expect(enc.finalizeToFile(trailingFrameDuration: 0.04))
+        #expect(enc.emittedFrameCount >= 2)
+        // Accounted frames: emitted + coalesced drops == 12 distinct 4K frames submitted
+        #expect(enc.emittedFrameCount + enc.coalescedFrameDrops == 12)
+
+        let decodedSrc = try #require(CGImageSourceCreateWithData(try Data(contentsOf: tempURL) as CFData, nil))
+        #expect(CGImageSourceGetCount(decodedSrc) == enc.emittedFrameCount)
+        let first = try #require(CGImageSourceCreateImageAtIndex(decodedSrc, 0, nil))
+        #expect(first.width == 1280 && first.height == 720)
+
+        // Verify mid-stream cancel() closes FileHandle cleanly without leaking or hanging
+        let cancelURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("shotlite-cancel-\(UUID().uuidString).gif")
+        defer { try? FileManager.default.removeItem(at: cancelURL) }
+        let cancelEnc = try FastGIFEncoder(outputURL: cancelURL, maxDimension: 640)
+        raw4K.withUnsafeBytes { rawBuf in
+            cancelEnc.addBGRAFrame(
+                baseAddress: rawBuf.baseAddress!,
+                width: srcW,
+                height: srcH,
+                bytesPerRow: srcBPR,
+                presentationTimeSeconds: 0.0
+            )
+        }
+        cancelEnc.cancel()
+        #expect(!cancelEnc.finalizeToFile())
+    }
 }

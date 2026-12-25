@@ -20,6 +20,7 @@ let package = Package(
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreText"),
                 .linkedFramework("ImageIO"),
+                .linkedFramework("Metal"),
                 .linkedFramework("UniformTypeIdentifiers"),
             ]
         ),

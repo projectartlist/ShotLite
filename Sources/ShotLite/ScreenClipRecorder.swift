@@ -121,7 +121,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var didTriggerMaxCap = false
 
     private var maxDurationSeconds: Double {
-        format == .mp4 ? 60.0 : 20.0
+        60.0
     }
 
     init(
@@ -263,7 +263,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
             }
 
         case .gif:
-            guard frameCounter < 450, let encoder = gifEncoder else {
+            guard frameCounter < 1_800, let encoder = gifEncoder else {
                 isAcceptingFrames = false
                 if !didTriggerMaxCap {
                     didTriggerMaxCap = true
@@ -272,7 +272,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                 return
             }
 
-            // Zero-CGImage fast path: stream raw BGRA8888 CVPixelBuffer straight into FastGIFEncoder!
+            // Zero-CGImage fast path: stream raw BGRA8888 CVPixelBuffer straight into FastGIFEncoder's Unified-Memory ring!
             if !hasOverlays && CVPixelBufferGetPixelFormatType(srcBuffer) == kCVPixelFormatType_32BGRA {
                 CVPixelBufferLockBaseAddress(srcBuffer, .readOnly)
                 let baseOpt = CVPixelBufferGetBaseAddress(srcBuffer)
@@ -285,7 +285,8 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                         width: srcW,
                         height: srcH,
                         bytesPerRow: srcBPR,
-                        presentationTimeSeconds: elapsed
+                        presentationTimeSeconds: elapsed,
+                        coalesceIfBusy: true
                     )
                     CVPixelBufferUnlockBaseAddress(srcBuffer, .readOnly)
                     lastPTS = pts
@@ -303,7 +304,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                 now: now,
                 thumbnailCap: nil
             ) {
-                encoder.addFrame(img, presentationTimeSeconds: elapsed)
+                encoder.addFrame(img, presentationTimeSeconds: elapsed, coalesceIfBusy: true)
                 lastPTS = pts
                 frameCounter += 1
             }
@@ -374,7 +375,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                         ))
                         return
                     }
-                    guard encoder.finalize() != nil else {
+                    guard encoder.finalizeToFile() else {
                         continuation.resume(throwing: CaptureError.captureFailed("Failed to finalize streaming GIF."))
                         return
                     }
@@ -399,6 +400,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
         let outURL = outputURL
         queue.async {
             self.isAcceptingFrames = false
+            self.gifEncoder?.cancel()
             self.gifEncoder = nil
             self.firstThumbnail = nil
             if let writer = self.assetWriter, writer.status == .writing {
@@ -416,6 +418,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
         let outURL = outputURL
         queue.sync {
             self.isAcceptingFrames = false
+            self.gifEncoder?.cancel()
             self.gifEncoder = nil
             self.firstThumbnail = nil
             if let writer = self.assetWriter, writer.status == .writing {
