@@ -13,8 +13,8 @@ ShotLite is engineered to be **100% offline and local-only**:
 
 | Version | Supported |
 | :--- | :--- |
-| `1.6.x` | Yes |
-| `< 1.6.0` | Upgrade to `1.6.0+` recommended |
+| `1.7.x` | Yes |
+| `< 1.7.0` | Upgrade to `1.7.0+` recommended |
 
 ## Reporting a Vulnerability
 

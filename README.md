@@ -216,10 +216,10 @@ ShotLite/
 │   │   └── StreamingPNGEncoder.swift        # Zero-canvas Display P3 streaming PNG (+1.36 MB encoder RAM)
 │   ├── ShotLite/                            # AppKit Neutral Carbon UI, zero-SF-Symbol launch & recorders
 │   └── ShotLiteOCR/                         # 119 KB isolated Vision OCR + QR/Barcode helper binary
-├── Tests/ShotLiteCoreTests/                 # 44 Swift Testing unit, memory & security regression tests
+├── Tests/ShotLiteCoreTests/                 # 51 Swift Testing unit, memory & security regression tests
 ├── site/                                    # Interactive EN/TR Hardware-Limit Benchmark site (GitHub Pages)
 └── scripts/
-    ├── test.sh                              # Runs full 44-test suite (Xcode or standalone CLT)
+    ├── test.sh                              # Runs full 51-test suite (Xcode or standalone CLT)
     └── build-app.sh                         # Release CMO + dead_strip builder & .app packager
 ```
 
@@ -245,7 +245,7 @@ brew install --cask projectartlist/tap/shotlite
 git clone https://github.com/projectartlist/ShotLite.git
 cd ShotLite
 
-# 1. Run all 44 unit, memory & security regression tests
+# 1. Run all 51 unit, memory & security regression tests
 bash scripts/test.sh
 
 # 2. Build optimized release bundle (CMO + dead_strip) and install to /Applications

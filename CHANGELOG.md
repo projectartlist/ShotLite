@@ -2,7 +2,7 @@
 
 All notable changes to **ShotLite** are documented in this file.
 
-## [Unreleased] — Hardware-Limit Engine
+## [1.7.0] — 2026-12-26 — Hardware-Limit Engine
 
 ### Hardware-Limit Performance & Memory Architecture
 - **10.9 MB Cold Idle Physical RAM & Zero SF Symbol Cold Launch:** Replaced cold-launch SF Symbol loading with a pure procedural `NSBezierPath` 4-corner viewfinder reticle in `AppDelegate`, keeping cold idle physical footprint at **`10.9 MB`** with **`0 KB`** retained `IOSurface` GPU memory.
@@ -14,8 +14,19 @@ All notable changes to **ShotLite** are documented in this file.
 - **End-to-End 100% Lossless Display P3 Color Pipeline & 120Hz ProMotion:** Preserved wide-gamut Display P3 color profiles across ScreenCaptureKit capture, `BeautifyRenderer`, `LosslessPinVault`, `ImageDiffEngine`, and `StreamingPNGEncoder`, paired with 64-bit SWAR scanning in `ImageDiffEngine` and `PixelRuler`, and zero-RAM file-backed OCR handoff.
 - **Interactive Hardware-Limit Benchmark Site & Documentation:** Upgraded the bilingual (`EN` / `TR`) GitHub Pages showcase (`site/`) with an interactive 6-scenario Hardware-Limit Benchmark Lab, live 10× 4K PinVault calculator, XNU `mmap`/`munmap` simulator, and refreshed `README.md` / `README.tr.md` architecture & comparison tables.
 
+### Reliability, Soak & Core Hardening
+- **50-Cycle Mixed-DPI Soak (`0 KB` `MALLOC_LARGE` Retention):** Eliminated remaining `MALLOC_LARGE` allocations across `AnnotationRenderer`, `ImageDiffEngine`, and `ScreenClipRecorder` via `DirectPageCanvas`, verified with a permanent 50-cycle mixed `@2x`/`@1x` soak test (`8.06 MB` final `phys_footprint`, `0 KB` retained).
+- **Sleep/Wake, Display Reconfiguration & `SCStream` Teardown Rescue:** Hardened `ScreenCapturer`, `ScreenClipRecorder`, and `ScrollingCaptureController` to handle `willSleepNotification`, `screensDidSleepNotification`, `didWakeNotification`, `didChangeScreenParametersNotification`, and `stream(_:didStopWithError:)` without leaking `SCStream`/`IOSurface` handles — rescuing captured GIF/scroll frames cleanly and resetting cached display lists.
+- **Core Concurrency & Edge-Case Hardening:**
+  - Enforced atomic one-shot ownership (`isConsumed`) and `mappedByteCount`-clamped handoffs in `DirectPageBuffer` (preventing double-`munmap` UAF and silent PNG truncation on `DirectPageMemorySink`).
+  - Added `inFlightProducers` fencing in `FastGIFEncoder` and unaligned row loads (`loadUnaligned`) for odd-width 4-byte BGRA rows.
+  - Fixed `ScrollStitcher` strip duplication when `prevAnchorY <= lastFrameStartY` and seam skipping at `maxTotalHeightPx`.
+  - Preserved full opacity on `.noneSkipLast` (RGBX) and `.noneSkipFirst` (BGRX) bitmaps across `StreamingPNGEncoder`, `AnnotationRenderer`, `ImageEncoder`, and `ImageDiffEngine`, plus monotonic `stateGeneration` fencing in `LosslessPinVault`.
+  - Hardened `OCRRunner` with concurrent `stderr` draining, `F_SETNOSIGPIPE` stdin protection, and cooperative-thread-safe task cancellation, and guarded re-entrant start/finish races in `ScreenClipRecorder` and `ScrollingCaptureController`.
+  - Replaced `@MainActor DispatchWorkItem` timeout in `ScreenCapturer` with Swift `Task` to prevent Swift 6.3 CMO `SIGSEGV`.
+
 ### Verification
-- Expanded `ShotLiteCoreTests` to **44 Swift Testing unit, memory, Display P3, streaming PNG, PinVault, Metal GIF, and security regression tests** (`0` compiler warnings, `0` external dependencies, `1.7 MB` app + `119 KB` OCR = `3.3 MB` `.app` bundle).
+- Expanded `ShotLiteCoreTests` to **51 Swift Testing unit, memory soak, Display P3, streaming PNG, PinVault, Metal GIF, concurrency, and security regression tests** (`0` external dependencies, `1.7 MB` app + `119 KB` OCR = `3.3 MB` `.app` bundle).
 
 ## [1.6.0] — 2026-12-25
 

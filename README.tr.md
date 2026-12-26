@@ -214,10 +214,10 @@ ShotLite/
 │   │   └── StreamingPNGEncoder.swift        # Sıfır-tuval Display P3 akışlı PNG (+1.36 MB kodlayıcı RAM)
 │   ├── ShotLite/                            # AppKit Neutral Carbon arayüzü, sıfır-SF-Symbol açılış & kaydediciler
 │   └── ShotLiteOCR/                         # 119 KB izole Vision OCR + QR/Barkod yardımcı dosyası
-├── Tests/ShotLiteCoreTests/                 # 44 Swift Testing birim, bellek ve güvenlik regresyon testi
+├── Tests/ShotLiteCoreTests/                 # 51 Swift Testing birim, bellek ve güvenlik regresyon testi
 ├── site/                                    # Etkileşimli EN/TR Donanım Sınırı Benchmark sitesi (GitHub Pages)
 └── scripts/
-    ├── test.sh                              # 44 testlik tam paketi çalıştırır (Xcode veya bağımsız CLT)
+    ├── test.sh                              # 51 testlik tam paketi çalıştırır (Xcode veya bağımsız CLT)
     └── build-app.sh                         # Release CMO + dead_strip derleyici ve .app paketleyici
 ```
 
@@ -243,7 +243,7 @@ brew install --cask projectartlist/tap/shotlite
 git clone https://github.com/projectartlist/ShotLite.git
 cd ShotLite
 
-# 1. Tüm 44 birim, bellek ve güvenlik testini çalıştır
+# 1. Tüm 51 birim, bellek ve güvenlik testini çalıştır
 bash scripts/test.sh
 
 # 2. Optimize release paketini (CMO + dead_strip) derle ve /Applications içine kur

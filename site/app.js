@@ -16,7 +16,7 @@
       ctaDownload: "Download for macOS",
       ctaBench: "Launch Benchmark Lab",
       heroSubnote:
-        "macOS 14.0+ · Apple Silicon · 1.7 MB binary · 44 verified tests · 0 dependencies · MIT Open Source",
+        "macOS 14.0+ · Apple Silicon · 1.7 MB binary · 51 verified tests · 0 dependencies · MIT Open Source",
       stat1Label: "Cold Idle Physical RAM",
       stat1Meta: "0 KB IOSurface · 0 SF Symbol cold launch",
       stat2Label: "SIMD4 NEON Beautify",
@@ -126,7 +126,7 @@
       matrixTitle: "Verified Hardware-Limit Scoreboard",
       matrixSub:
         "Apple Silicon · macOS 26 · Measured via vmmap --summary, Swift Testing & live pipelines",
-      matrixPill: "0 External Dependencies · 44 Tests",
+      matrixPill: "0 External Dependencies · 51 Tests",
       thMetric: "Subsystem / Benchmark",
       thShotlite: "ShotLite (Hardware-Limit Engine)",
       thOther: "Typical Heavy / Electron Suite",
@@ -221,7 +221,7 @@
       dmgNote:
         'Download directly from <a href="https://github.com/projectartlist/ShotLite/releases/latest" target="_blank" rel="noopener">GitHub Releases</a>, drag to <code>/Applications</code>, then run <code>xattr -cr /Applications/ShotLite.app</code> once.',
       sourceNote:
-        "Requires macOS 14.0+ and Swift 6.0+ (Xcode 16+ or Command Line Tools). Runs 44 unit, memory & security regression tests before building the 3.3 MB release bundle.",
+        "Requires macOS 14.0+ and Swift 6.0+ (Xcode 16+ or Command Line Tools). Runs 51 unit, memory & security regression tests before building the 3.3 MB release bundle.",
       copy: "Copy",
       copied: "Copied",
       xrayOff: "X-Ray Diff (D)",
@@ -244,7 +244,7 @@
       ctaDownload: "macOS için İndir",
       ctaBench: "Benchmark Labını Aç",
       heroSubnote:
-        "macOS 14.0+ · Apple Silicon · 1.7 MB binary · 44 doğrulanmış test · 0 bağımlılık · MIT Açık Kaynak",
+        "macOS 14.0+ · Apple Silicon · 1.7 MB binary · 51 doğrulanmış test · 0 bağımlılık · MIT Açık Kaynak",
       stat1Label: "Soğuk Boşta Fiziksel RAM",
       stat1Meta: "0 KB IOSurface · sıfır SF Symbol soğuk açılış",
       stat2Label: "SIMD4 NEON Beautify",
@@ -354,7 +354,7 @@
       matrixTitle: "Doğrulanmış Donanım Sınırı Karşılaştırma Tablosu",
       matrixSub:
         "Apple Silicon · macOS 26 · vmmap --summary, Swift Testing ve canlı hat ölçümleri",
-      matrixPill: "0 Dış Bağımlılık · 44 Test",
+      matrixPill: "0 Dış Bağımlılık · 51 Test",
       thMetric: "Alt Sistem / Ölçüt",
       thShotlite: "ShotLite (Donanım Sınırı Motoru)",
       thOther: "Tipik Ağır / Electron Ekran Aracı",
@@ -448,7 +448,7 @@
       dmgNote:
         '<a href="https://github.com/projectartlist/ShotLite/releases/latest" target="_blank" rel="noopener">GitHub Releases</a> üzerinden indirin, <code>/Applications</code> içine taşıyın ve ilk açılışta bir kez <code>xattr -cr /Applications/ShotLite.app</code> çalıştırın.',
       sourceNote:
-        "macOS 14.0+ ve Swift 6.0+ (Xcode 16+ veya Command Line Tools) gerekir. 3.3 MB release paketini derlemeden önce 44 birim, bellek ve güvenlik testini çalıştırır.",
+        "macOS 14.0+ ve Swift 6.0+ (Xcode 16+ veya Command Line Tools) gerekir. 3.3 MB release paketini derlemeden önce 51 birim, bellek ve güvenlik testini çalıştırır.",
       copy: "Kopyala",
       copied: "Kopyalandı",
       xrayOff: "X-Ray Fark (D)",

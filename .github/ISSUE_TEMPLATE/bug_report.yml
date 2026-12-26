@@ -24,7 +24,7 @@ body:
     attributes:
       label: Environment
       description: macOS version, Mac model (Apple Silicon / Intel), display setup, and ShotLite version.
-      placeholder: "macOS 15.4 · MacBook Pro M3 (2x Retina + external 4K) · ShotLite v1.6.0"
+      placeholder: "macOS 15.4 · MacBook Pro M3 (2x Retina + external 4K) · ShotLite v1.7.0"
     validations:
       required: true
   - type: textarea
