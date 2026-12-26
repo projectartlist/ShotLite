@@ -32,10 +32,13 @@ final class ScrollingCaptureController {
     private var pendingGrab = false
     private var isFinishing = false
     private var isRunning = false
+    private var consecutiveGrabFailures = 0
 
     private var scrollMonitor: Any?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var grabWorkItem: DispatchWorkItem?
     private var heartbeatTimer: Timer?
 
@@ -75,10 +78,12 @@ final class ScrollingCaptureController {
         self.isFinishing = false
         self.isGrabbing = false
         self.pendingGrab = false
+        self.consecutiveGrabFailures = 0
 
         buildFrameOverlay(for: clamped)
         buildControlHUD(for: clamped, on: screen)
         installEventMonitors()
+        installLifecycleObservers()
 
         Task { @MainActor [weak self] in
             guard let self, self.isRunning else { return }
@@ -114,10 +119,18 @@ final class ScrollingCaptureController {
         guard isRunning, !isFinishing else { return }
         isFinishing = true
         stopInputAndTimers()
+        session = nil
 
         statusLabel?.stringValue = L10n.text(en: "Stitching final image…", tr: "Son görsel birleştiriliyor…")
 
-        guard let box = stitchBox, let screen = targetScreen ?? NSScreen.main else {
+        let liveScreen: NSScreen? = {
+            if let preferred = targetScreen, NSScreen.screens.contains(preferred) {
+                return preferred
+            }
+            return NSScreen.main ?? NSScreen.screens.first
+        }()
+
+        guard let box = stitchBox, let screen = liveScreen else {
             cancel(notifyCallback: true)
             return
         }
@@ -444,6 +457,7 @@ final class ScrollingCaptureController {
             guard let self else { return }
             do {
                 let frame = try await session.captureCropped(screenRect: rect)
+                self.consecutiveGrabFailures = 0
                 guard self.isRunning, !self.isFinishing else {
                     self.isGrabbing = false
                     return
@@ -488,11 +502,67 @@ final class ScrollingCaptureController {
                 }
             } catch {
                 self.isGrabbing = false
+                self.consecutiveGrabFailures += 1
+                if self.consecutiveGrabFailures >= 2 && self.isRunning && !self.isFinishing {
+                    ScreenCapturer.invalidateDisplayCache()
+                    self.session = nil
+                    self.finishCapture()
+                }
             }
         }
     }
 
+    private func installLifecycleObservers() {
+        removeLifecycleObservers()
+
+        let handleInterruption: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isRunning, !self.isFinishing else { return }
+                ScreenCapturer.invalidateDisplayCache()
+                self.session = nil
+                self.finishCapture()
+            }
+        }
+
+        let appObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main,
+            using: handleInterruption
+        )
+        lifecycleObservers.append(appObserver)
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.didWakeNotification,
+        ] {
+            let obs = wsCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main,
+                using: handleInterruption
+            )
+            workspaceObservers.append(obs)
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll(keepingCapacity: false)
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll(keepingCapacity: false)
+    }
+
     private func stopInputAndTimers() {
+        removeLifecycleObservers()
         grabWorkItem?.cancel()
         grabWorkItem = nil
         heartbeatTimer?.invalidate()
@@ -516,7 +586,16 @@ final class ScrollingCaptureController {
         isFinishing = false
         isGrabbing = false
         pendingGrab = false
+        consecutiveGrabFailures = 0
         stopInputAndTimers()
+
+        let oldBox = stitchBox
+        stitchBox = nil
+        if let oldBox {
+            stitchQueue.async {
+                oldBox.stitcher.reset()
+            }
+        }
 
         autoreleasepool {
             finishButton?.teardown()
@@ -532,7 +611,6 @@ final class ScrollingCaptureController {
             hudPanel?.releaseBackingStoreAndClose()
             hudPanel = nil
             session = nil
-            stitchBox = nil
             onComplete = nil
             onCancel = nil
             CATransaction.flush()

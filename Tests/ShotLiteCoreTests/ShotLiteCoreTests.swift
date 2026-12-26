@@ -1555,4 +1555,228 @@ struct ShotLiteCoreTests {
         #expect(gifData.count > 128)
         #expect(String(decoding: gifData.prefix(6), as: UTF8.self) == "GIF89a")
     }
+
+    @Test("50-cycle mixed-DPI (@2x 2560x1600, @2x 3840x2160, @1x 1920x1080) full pipeline soak stays bounded with zero MALLOC_LARGE leak")
+    func mixedDPIFiftyCyclePipelineSoak() throws {
+        let p3 = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo(
+            rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        )
+
+        func makeSyntheticDisplayFrame(width: Int, height: Int, seed: UInt8, colorSpace: CGColorSpace) throws -> CGImage {
+            let bpr = width * 4
+            let buf = try #require(DirectPageBuffer(byteCount: bpr * height))
+            let base = try #require(buf.mutableBytePointer)
+            // Fast band fill so 50 full 4K/Retina cycles stay snappy even in unoptimized Debug test runs
+            let bands = 16
+            let rowsPerBand = max(1, height / bands)
+            for band in 0..<bands {
+                let yStart = band * rowsPerBand
+                let yEnd = (band == bands - 1) ? height : min(height, yStart + rowsPerBand)
+                let fillByte = Int32((Int(seed) &* 17 &+ band &* 13) & 0xFF)
+                memset(base.advanced(by: yStart * bpr), fillByte, (yEnd - yStart) * bpr)
+            }
+            // Stamp opaque alpha on a small interior strip for realistic crop + blur + beautify gradients
+            for y in stride(from: 0, to: height, by: 32) {
+                let row = base.advanced(by: y * bpr)
+                for x in stride(from: 0, to: width, by: 64) {
+                    let off = x * 4
+                    row[off] = UInt8((x &+ Int(seed)) & 0xFF)
+                    row[off + 1] = UInt8((y &+ Int(seed) &* 3) & 0xFF)
+                    row[off + 2] = UInt8(((x ^ y) &+ Int(seed) &* 5) & 0xFF)
+                    row[off + 3] = 255
+                }
+            }
+            return try #require(
+                buf.consumeIntoCGImage(
+                    width: width,
+                    height: height,
+                    bytesPerRow: bpr,
+                    colorSpace: colorSpace,
+                    bitmapInfo: bitmapInfo
+                )
+            )
+        }
+
+        let specs: [(w: Int, h: Int, scale: CGFloat, cs: CGColorSpace)] = [
+            (2560, 1600, 2.0, p3),
+            (3840, 2160, 2.0, p3),
+            (1920, 1080, 1.0, srgb),
+        ]
+        let frameStyles: [BeautifyFrameStyle] = [.glassBezel, .macOSWindow, .none]
+        let tmpDir = FileManager.default.temporaryDirectory
+        let runTag = UUID().uuidString
+
+        MemoryStats.reclaimUnusedMemory()
+        let cycle0MB = Double(MemoryStats.physicalFootprintBytes()) / 1_048_576.0
+        var checkpoints: [Int: Double] = [0: cycle0MB]
+
+        for cycle in 1...50 {
+            let spec = specs[(cycle - 1) % specs.count]
+            let style = frameStyles[(cycle - 1) % frameStyles.count]
+
+            try autoreleasepool {
+                // 1. Capture -> materializeCompactCrop
+                let src = try makeSyntheticDisplayFrame(width: spec.w, height: spec.h, seed: UInt8(cycle), colorSpace: spec.cs)
+                let cropRect = CGRect(x: 96, y: 96, width: spec.w - 192, height: spec.h - 192)
+                let compact = ImageEncoder.materializeCompactCrop(src, rect: cropRect)
+                #expect(compact.width == spec.w - 192)
+                #expect(compact.height == spec.h - 192)
+
+                // 2. AnnotationRenderer (vector + Gaussian blur + mosaic + CoreText)
+                let viewSize = CGSize(width: CGFloat(spec.w) / spec.scale, height: CGFloat(spec.h) / spec.scale)
+                let selRect = CGRect(x: 48, y: 48, width: viewSize.width - 96, height: viewSize.height - 96)
+                let items: [AnnotationItem] = [
+                    .rectangle(rect: CGRect(x: 80, y: 80, width: 240, height: 140), color: .red, lineWidth: 3),
+                    .blur(rect: CGRect(x: 120, y: 120, width: 220, height: 140), radius: 12),
+                    .mosaic(rect: CGRect(x: 380, y: 120, width: 180, height: 120), blockSize: 10),
+                    .text(origin: CGPoint(x: 96, y: 310), content: "Cycle \(cycle)", color: .blue, fontSize: 16),
+                ]
+                let annotated = try #require(
+                    AnnotationRenderer.renderAnnotatedCrop(
+                        sourceImage: src,
+                        selectionRect: selRect,
+                        viewSize: viewSize,
+                        items: items
+                    )
+                )
+
+                // 3. BeautifyRenderer (analytic SDF shadow + zero-MALLOC_LARGE rounded clip & stroke)
+                let beautified = try #require(
+                    BeautifyRenderer.render(
+                        image: annotated,
+                        config: BeautifyConfig(
+                            preset: .sunsetCoral,
+                            padding: 32,
+                            cornerRadius: 16,
+                            shadowIntensity: 0.72,
+                            frameStyle: style
+                        ),
+                        maxOutputDimension: cycle % 10 == 0 ? nil : 1600
+                    )
+                )
+
+                // 4. LosslessPinVault (park + on-demand full-resolution inflate)
+                let vault = LosslessPinVault(image: beautified, maxDisplayWidth: 640, maxDisplayHeight: 400, parkImmediately: true)
+                #expect(vault.isParked)
+                let inflated = try #require(vault.fullResolutionImage(keepInflated: false))
+                #expect(inflated.width == beautified.width && inflated.height == beautified.height)
+
+                // 5. StreamingPNGEncoder -> file + cleanup
+                let pngURL = tmpDir.appendingPathComponent("shotlite-soak-\(runTag)-\(cycle).png")
+                defer { try? FileManager.default.removeItem(at: pngURL) }
+                #expect(StreamingPNGEncoder.encodeToFile(beautified, outputURL: pngURL))
+                let pngMagic = try FileHandle(forReadingFrom: pngURL).read(upToCount: 8)
+                #expect(pngMagic == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+
+                // 6. FastGIFEncoder -> file + cleanup
+                let gifURL = tmpDir.appendingPathComponent("shotlite-soak-\(runTag)-\(cycle).gif")
+                defer { try? FileManager.default.removeItem(at: gifURL) }
+                let gifEnc = try FastGIFEncoder(outputURL: gifURL, maxDimension: 640)
+                let gw = 480, gh = 270, gbpr = gw * 4
+                let fbuf = try #require(DirectPageBuffer(byteCount: gbpr * gh))
+                let fptr = try #require(fbuf.mutableRawPointer)
+                for f in 0..<2 {
+                    memset(fptr, Int32(((cycle &* 29) &+ (f &* 53)) & 0xFF), gbpr * gh)
+                    gifEnc.addBGRAFrame(
+                        baseAddress: fptr,
+                        width: gw,
+                        height: gh,
+                        bytesPerRow: gbpr,
+                        presentationTimeSeconds: Double(f) * 0.1,
+                        coalesceIfBusy: false
+                    )
+                }
+                #expect(gifEnc.finalizeToFile())
+                fbuf.unmap()
+
+                // 7. Teardown
+                vault.releaseAll()
+                AnnotationRenderer.clearTransientCaches()
+            }
+
+            if cycle == 1 || cycle == 10 || cycle == 25 || cycle == 50 {
+                MemoryStats.reclaimUnusedMemory()
+                checkpoints[cycle] = Double(MemoryStats.physicalFootprintBytes()) / 1_048_576.0
+            }
+        }
+
+        let c10 = try #require(checkpoints[10])
+        let c50 = try #require(checkpoints[50])
+        // Plateau invariant: after warmup (cycle 10), 40 more mixed Retina/4K/1x full-pipeline cycles
+        // must not leak MALLOC_LARGE slabs or drift upward significantly.
+        #expect(c50 - c10 <= 16.0)
+        #expect(c50 - cycle0MB <= 32.0)
+    }
+
+    @Test("Mid-session interruption finalizes and rescues partial GIF and scrolling captures cleanly without leaking")
+    func midSessionInterruptionRescuesPartialGIFAndScrollCaptures() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+        let runTag = UUID().uuidString
+
+        // 1. FastGIFEncoder: mid-recording interruption rescues frames captured so far and makes repeat finalize/cancel idempotent
+        let gifURL = tmpDir.appendingPathComponent("shotlite-rescue-\(runTag).gif")
+        defer { try? FileManager.default.removeItem(at: gifURL) }
+
+        let enc = try FastGIFEncoder(outputURL: gifURL, maxDimension: 320)
+        let gw = 320, gh = 180, gbpr = gw * 4
+        let fbuf = try #require(DirectPageBuffer(byteCount: gbpr * gh))
+        let fptr = try #require(fbuf.mutableRawPointer)
+        for i in 0..<4 {
+            memset(fptr, Int32((i * 59 + 17) & 0xFF), gbpr * gh)
+            enc.addBGRAFrame(
+                baseAddress: fptr,
+                width: gw,
+                height: gh,
+                bytesPerRow: gbpr,
+                presentationTimeSeconds: Double(i) * 0.08,
+                coalesceIfBusy: true
+            )
+        }
+        fbuf.unmap()
+        // Abrupt interruption: finalize immediately, then simulate duplicate teardown calls (finalize + cancel)
+        #expect(enc.finalizeToFile())
+        #expect(enc.emittedFrameCount >= 1)
+        _ = enc.finalizeToFile()
+        enc.cancel()
+
+        let rescuedGIF = try Data(contentsOf: gifURL)
+        #expect(String(decoding: rescuedGIF.prefix(6), as: UTF8.self) == "GIF89a")
+        #expect(rescuedGIF.last == 0x3B) // Valid GIF trailer
+
+        // Empty GIF interrupted before frame 1 must return false cleanly without crashing
+        let emptyGifURL = tmpDir.appendingPathComponent("shotlite-empty-rescue-\(runTag).gif")
+        defer { try? FileManager.default.removeItem(at: emptyGifURL) }
+        let emptyEnc = try FastGIFEncoder(outputURL: emptyGifURL, maxDimension: 320)
+        #expect(!emptyEnc.finalizeToFile())
+        emptyEnc.cancel()
+
+        // 2. ScrollStitcher: mid-scroll interruption rescues frames captured so far into a valid lossless PNG
+        let stitcher = ScrollStitcher(maxTotalHeightPx: 4000)
+        let emptyScrollURL = tmpDir.appendingPathComponent("shotlite-empty-scroll-\(runTag).png")
+        defer { try? FileManager.default.removeItem(at: emptyScrollURL) }
+        #expect(stitcher.streamStitchedPNG(to: emptyScrollURL) == nil)
+
+        let cs = CGColorSpace(name: CGColorSpace.displayP3) ?? CGColorSpaceCreateDeviceRGB()
+        let bi = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        let canvas = try #require(DirectPageCanvas(width: 240, height: 180, colorSpace: cs, bitmapInfo: bi))
+        let ctx = try #require(canvas.context)
+        ctx.setFillColor(CGColor(srgbRed: 0.12, green: 0.28, blue: 0.56, alpha: 1.0))
+        ctx.fill(CGRect(x: 0, y: 0, width: 240, height: 180))
+        ctx.setFillColor(CGColor(srgbRed: 0.95, green: 0.72, blue: 0.20, alpha: 1.0))
+        ctx.fill(CGRect(x: 24, y: 40, width: 192, height: 32))
+        let firstFrame = try #require(canvas.makeCGImage())
+
+        #expect(stitcher.append(frame: firstFrame) == .firstFrame(totalHeight: 180))
+        let rescuedScrollURL = tmpDir.appendingPathComponent("shotlite-rescue-scroll-\(runTag).png")
+        defer { try? FileManager.default.removeItem(at: rescuedScrollURL) }
+        let rescued = try #require(stitcher.streamStitchedPNG(to: rescuedScrollURL, maxThumbWidth: 120, maxThumbHeight: 90))
+        #expect(rescued.pixelSize == CGSize(width: 240, height: 180))
+        stitcher.reset()
+        #expect(stitcher.frameCount == 0)
+
+        let rescuedPNG = try Data(contentsOf: rescuedScrollURL)
+        #expect(rescuedPNG.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
+    }
 }

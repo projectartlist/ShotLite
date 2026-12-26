@@ -976,7 +976,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 region: rect,
                 on: screen,
                 onComplete: { [weak self] output in
-                    self?.finishRecordedClip(output, on: screen)
+                    let liveScreen = NSScreen.screens.contains(screen) ? screen : (NSScreen.main ?? NSScreen.screens.first ?? screen)
+                    self?.finishRecordedClip(output, on: liveScreen)
                 },
                 onCancel: {}
             )

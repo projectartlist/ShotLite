@@ -137,14 +137,35 @@ public enum AnnotationRenderer {
         }
         defer { pageA.unmap() }
 
-        // Fast zero-copy direct vImage downsample from sourceImage BGRA8888 slice (with CGContext fallback)
+        // Fast zero-copy direct vImage downsample from sourceImage BGRA8888 slice (with CGContext fallback).
+        // Uses DirectPageBuffer.withZeroCopyBytes first so large Retina/4K frames NEVER call
+        // CGDataProviderCopyData (which copies multi-MB frames into libmalloc MALLOC_LARGE_CACHE).
         var didDirectScale = false
-        if ImageEncoder.isDirectBGRA8888(sourceImage),
-           let srcData = sourceImage.dataProvider?.data,
-           let srcPtr = CFDataGetBytePtr(srcData) {
+        if ImageEncoder.isDirectBGRA8888(sourceImage) {
             let srcBPR = sourceImage.bytesPerRow
             let maxOffset = (cropY + srcH - 1) * srcBPR + (cropX + srcW) * 4
-            if maxOffset <= CFDataGetLength(srcData) {
+            let zeroCopyScaled = DirectPageBuffer.withZeroCopyBytes(of: sourceImage) { srcPtr, totalLen -> Bool in
+                guard maxOffset <= totalLen else { return false }
+                var srcBuf = vImage_Buffer(
+                    data: UnsafeMutableRawPointer(mutating: srcPtr.advanced(by: cropY * srcBPR + cropX * 4)),
+                    height: vImagePixelCount(srcH),
+                    width: vImagePixelCount(srcW),
+                    rowBytes: srcBPR
+                )
+                var dstBuf = vImage_Buffer(
+                    data: ptrA,
+                    height: vImagePixelCount(h),
+                    width: vImagePixelCount(w),
+                    rowBytes: rowBytes
+                )
+                return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, vImage_Flags(kvImageDoNotTile)) == kvImageNoError
+            }
+            if zeroCopyScaled == true {
+                didDirectScale = true
+            } else if sourceImage.width * sourceImage.height <= 65_536,
+                      let srcData = sourceImage.dataProvider?.data,
+                      let srcPtr = CFDataGetBytePtr(srcData),
+                      maxOffset <= CFDataGetLength(srcData) {
                 var srcBuf = vImage_Buffer(
                     data: UnsafeMutableRawPointer(mutating: srcPtr.advanced(by: cropY * srcBPR + cropX * 4)),
                     height: vImagePixelCount(srcH),

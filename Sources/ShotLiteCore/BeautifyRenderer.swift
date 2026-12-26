@@ -370,7 +370,6 @@ public enum BeautifyRenderer {
                 height: totalCardH
             )
             let outerRadius = min(config.cornerRadius * unit, min(cardRect.width, cardRect.height) * 0.25)
-            let outerPath = CGPath(roundedRect: cardRect, cornerWidth: outerRadius, cornerHeight: outerRadius, transform: nil)
 
             // 1–4. Fused Single-Pass Synthesis (ARM64 4-Wide SIMD + Theorem-Exact Constant Span Partitioning):
             //   - Band-limited 64×64 Display-P3 Aurora Mesh bilinearly interpolated to full Retina
@@ -392,107 +391,320 @@ public enum BeautifyRenderer {
                 synthesizeGlassBezel: config.frameStyle == .glassBezel
             )
 
-            // 5. Render Frame Style + Clipped Screenshot
+            // 5. Render Frame Style + Analytically Rounded Screenshot (0 KB CoreGraphics clip/stroke masks -> 0 KB MALLOC_LARGE!)
             switch config.frameStyle {
             case .none:
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.clip()
-                ctx.draw(source, in: cardRect)
-                ctx.restoreGState()
+                drawWithAnalyticRoundedClip(
+                    rect: cardRect,
+                    cornerRadius: outerRadius,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                ) {
+                    ctx.draw(source, in: cardRect)
+                }
 
-                // Crisp subtle specular rim
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: palette.isLightSurface ? 0.55 : 0.26))
-                ctx.setLineWidth(max(1.0, 1.0 * unit))
-                ctx.strokePath()
-                ctx.restoreGState()
+                // Crisp subtle specular rim (analytic SDF — avoids CoreGraphics' ~8 MB full-canvas stroke mask)
+                drawAnalyticRoundedRectStroke(
+                    rect: cardRect,
+                    cornerRadius: outerRadius,
+                    lineWidth: max(1.0, 1.0 * unit),
+                    r: 1, g: 1, b: 1,
+                    alpha: palette.isLightSurface ? 0.55 : 0.26,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                )
 
             case .glassBezel:
                 // Frosted glass surround + outer specular rim were already synthesized analytically with 0 clip buffers!
-                // Now draw only the inner screenshot + inner hairline.
+                // Now draw only the inner screenshot + inner hairline using analytic corner masking (0 KB MALLOC_LARGE).
                 let innerRect = cardRect.insetBy(dx: bezelPad, dy: bezelPad)
                 let innerRadius = max(2, outerRadius - bezelPad * 0.65)
-                let innerPath = CGPath(roundedRect: innerRect, cornerWidth: innerRadius, cornerHeight: innerRadius, transform: nil)
-                ctx.saveGState()
-                ctx.addPath(innerPath)
-                ctx.clip()
-                ctx.draw(source, in: innerRect)
-                ctx.restoreGState()
+                drawWithAnalyticRoundedClip(
+                    rect: innerRect,
+                    cornerRadius: innerRadius,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                ) {
+                    ctx.draw(source, in: innerRect)
+                }
 
-                ctx.saveGState()
-                ctx.addPath(innerPath)
-                ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18))
-                ctx.setLineWidth(max(0.75, 0.75 * unit))
-                ctx.strokePath()
-                ctx.restoreGState()
+                drawAnalyticRoundedRectStroke(
+                    rect: innerRect,
+                    cornerRadius: innerRadius,
+                    lineWidth: max(0.75, 0.75 * unit),
+                    r: 0, g: 0, b: 0,
+                    alpha: 0.18,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                )
 
             case .macOSWindow:
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.clip()
+                drawWithAnalyticRoundedClip(
+                    rect: cardRect,
+                    cornerRadius: outerRadius,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                ) {
+                    // Screenshot sits below titlebar (AppKit bottom-left coordinates)
+                    let imgRect = CGRect(x: cardRect.minX, y: cardRect.minY, width: drawImgW, height: drawImgH)
+                    ctx.draw(source, in: imgRect)
 
-                // Screenshot sits below titlebar (AppKit bottom-left coordinates)
-                let imgRect = CGRect(x: cardRect.minX, y: cardRect.minY, width: drawImgW, height: drawImgH)
-                ctx.draw(source, in: imgRect)
+                    // Sleek macOS window chrome header bar
+                    let barRect = CGRect(x: cardRect.minX, y: cardRect.maxY - titleBarH, width: cardRect.width, height: titleBarH)
+                    let topCol = palette.isLightSurface
+                        ? CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 0.98)
+                        : CGColor(srgbRed: 0.16, green: 0.17, blue: 0.20, alpha: 0.96)
+                    let botCol = palette.isLightSurface
+                        ? CGColor(srgbRed: 0.91, green: 0.92, blue: 0.94, alpha: 0.98)
+                        : CGColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 0.96)
+                    if let barGrad = CGGradient(colorsSpace: cs, colors: [topCol, botCol] as CFArray, locations: [0, 1]) {
+                        ctx.saveGState()
+                        ctx.clip(to: barRect)
+                        ctx.drawLinearGradient(
+                            barGrad,
+                            start: CGPoint(x: barRect.midX, y: barRect.maxY),
+                            end: CGPoint(x: barRect.midX, y: barRect.minY),
+                            options: []
+                        )
+                        ctx.restoreGState()
+                    }
 
-                // Sleek macOS window chrome header bar
-                let barRect = CGRect(x: cardRect.minX, y: cardRect.maxY - titleBarH, width: cardRect.width, height: titleBarH)
-                let topCol = palette.isLightSurface
-                    ? CGColor(srgbRed: 0.96, green: 0.97, blue: 0.98, alpha: 0.98)
-                    : CGColor(srgbRed: 0.16, green: 0.17, blue: 0.20, alpha: 0.96)
-                let botCol = palette.isLightSurface
-                    ? CGColor(srgbRed: 0.91, green: 0.92, blue: 0.94, alpha: 0.98)
-                    : CGColor(srgbRed: 0.12, green: 0.13, blue: 0.16, alpha: 0.96)
-                if let barGrad = CGGradient(colorsSpace: cs, colors: [topCol, botCol] as CFArray, locations: [0, 1]) {
-                    ctx.saveGState()
-                    ctx.clip(to: barRect)
-                    ctx.drawLinearGradient(
-                        barGrad,
-                        start: CGPoint(x: barRect.midX, y: barRect.maxY),
-                        end: CGPoint(x: barRect.midX, y: barRect.minY),
-                        options: []
-                    )
-                    ctx.restoreGState()
+                    // Hairline divider under titlebar
+                    ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: palette.isLightSurface ? 0.45 : 0.10))
+                    ctx.fill(CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: max(1, 1 * unit)))
+
+                    // Authentic macOS traffic lights (Red, Yellow, Green)
+                    let dotR = 5.4 * unit
+                    let dotY = barRect.midY
+                    let startX = barRect.minX + 16.0 * unit
+                    let stepX = 18.5 * unit
+                    let lights: [(CGFloat, CGFloat, CGFloat)] = [
+                        (1.00, 0.37, 0.34),
+                        (1.00, 0.74, 0.18),
+                        (0.16, 0.79, 0.25),
+                    ]
+                    for (idx, col) in lights.enumerated() {
+                        let cx = startX + CGFloat(idx) * stepX
+                        let dotRect = CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2)
+                        ctx.setFillColor(CGColor(srgbRed: col.0, green: col.1, blue: col.2, alpha: 1.0))
+                        ctx.fillEllipse(in: dotRect)
+                        ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18))
+                        ctx.setLineWidth(max(0.5, 0.6 * unit))
+                        ctx.strokeEllipse(in: dotRect)
+                    }
                 }
 
-                // Hairline divider under titlebar
-                ctx.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: palette.isLightSurface ? 0.45 : 0.10))
-                ctx.fill(CGRect(x: barRect.minX, y: barRect.minY, width: barRect.width, height: max(1, 1 * unit)))
-
-                // Authentic macOS traffic lights (Red, Yellow, Green)
-                let dotR = 5.4 * unit
-                let dotY = barRect.midY
-                let startX = barRect.minX + 16.0 * unit
-                let stepX = 18.5 * unit
-                let lights: [(CGFloat, CGFloat, CGFloat)] = [
-                    (1.00, 0.37, 0.34),
-                    (1.00, 0.74, 0.18),
-                    (0.16, 0.79, 0.25),
-                ]
-                for (idx, col) in lights.enumerated() {
-                    let cx = startX + CGFloat(idx) * stepX
-                    let dotRect = CGRect(x: cx - dotR, y: dotY - dotR, width: dotR * 2, height: dotR * 2)
-                    ctx.setFillColor(CGColor(srgbRed: col.0, green: col.1, blue: col.2, alpha: 1.0))
-                    ctx.fillEllipse(in: dotRect)
-                    ctx.setStrokeColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0.18))
-                    ctx.setLineWidth(max(0.5, 0.6 * unit))
-                    ctx.strokeEllipse(in: dotRect)
-                }
-
-                ctx.restoreGState()
-
-                // Outer crisp window bezel
-                ctx.saveGState()
-                ctx.addPath(outerPath)
-                ctx.setStrokeColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: palette.isLightSurface ? 0.68 : 0.26))
-                ctx.setLineWidth(max(1.0, 1.0 * unit))
-                ctx.strokePath()
-                ctx.restoreGState()
+                // Outer crisp window bezel (analytic SDF — avoids CoreGraphics' ~8 MB full-canvas stroke mask)
+                drawAnalyticRoundedRectStroke(
+                    rect: cardRect,
+                    cornerRadius: outerRadius,
+                    lineWidth: max(1.0, 1.0 * unit),
+                    r: 1, g: 1, b: 1,
+                    alpha: palette.isLightSurface ? 0.68 : 0.26,
+                    canvasBytes: canvasBytes,
+                    bytesPerRow: canvas.bytesPerRow,
+                    outW: outW,
+                    outH: outH
+                )
             }
 
             return canvas.makeCGImage()
+        }
+    }
+
+    // MARK: - Zero-MALLOC_LARGE Analytic Rounded-Rect Compositing & Rim Stroke
+
+    /// Saves only the 4 small corner patches of `canvasBytes` covering `rect`'s rounded corners (`~16–32 KB`),
+    /// invokes `drawContent()` unclipped (completely avoiding CoreGraphics' `~8–10 MB` `MALLOC_LARGE` clip mask),
+    /// then blends only those 4 corner patches back using exact analytic sub-pixel SDF coverage.
+    private static func drawWithAnalyticRoundedClip(
+        rect: CGRect,
+        cornerRadius: CGFloat,
+        canvasBytes: UnsafeMutablePointer<UInt8>,
+        bytesPerRow: Int,
+        outW: Int,
+        outH: Int,
+        drawContent: () -> Void
+    ) {
+        let r = Float(max(0, min(cornerRadius, min(rect.width, rect.height) * 0.5)))
+        let xMin = max(0, Int(floor(rect.minX)))
+        let xMax = min(outW, Int(ceil(rect.maxX)))
+        let yMin = max(0, Int(floor(CGFloat(outH) - rect.maxY)))
+        let yMax = min(outH, Int(ceil(CGFloat(outH) - rect.minY)))
+
+        guard r > 0.25, xMin < xMax, yMin < yMax else {
+            drawContent()
+            return
+        }
+
+        let pad = Int(ceil(r)) + 2
+        let leftEnd = min(xMax, xMin + pad)
+        let rightStart = max(leftEnd, xMax - pad)
+        let topEnd = min(yMax, yMin + pad)
+        let botStart = max(topEnd, yMax - pad)
+
+        let boxes: [(Int, Int, Int, Int)] = [
+            (xMin, leftEnd, yMin, topEnd),
+            (rightStart, xMax, yMin, topEnd),
+            (xMin, leftEnd, botStart, yMax),
+            (rightStart, xMax, botStart, yMax),
+        ]
+
+        var totalSaved = 0
+        for (bx0, bx1, by0, by1) in boxes where bx0 < bx1 && by0 < by1 {
+            totalSaved += (bx1 - bx0) * (by1 - by0)
+        }
+        var savedBackdrop = [UInt32](repeating: 0, count: totalSaved)
+        var cursor = 0
+        for (bx0, bx1, by0, by1) in boxes where bx0 < bx1 && by0 < by1 {
+            let bw = bx1 - bx0
+            for y in by0..<by1 {
+                let row32 = UnsafeRawPointer(canvasBytes.advanced(by: y * bytesPerRow))
+                    .assumingMemoryBound(to: UInt32.self)
+                for dx in 0..<bw {
+                    savedBackdrop[cursor] = row32[bx0 + dx]
+                    cursor += 1
+                }
+            }
+        }
+
+        drawContent()
+
+        let cx = Float(rect.midX)
+        let cyCG = Float(rect.midY)
+        let innerHX = max(0, Float(rect.width * 0.5) - r)
+        let innerHY = max(0, Float(rect.height * 0.5) - r)
+
+        cursor = 0
+        for (bx0, bx1, by0, by1) in boxes where bx0 < bx1 && by0 < by1 {
+            for y in by0..<by1 {
+                let pyCG = Float(outH - 1 - y) + 0.5
+                let dy = abs(pyCG - cyCG)
+                let row32 = UnsafeMutableRawPointer(canvasBytes.advanced(by: y * bytesPerRow))
+                    .assumingMemoryBound(to: UInt32.self)
+                for x in bx0..<bx1 {
+                    let bgPx = savedBackdrop[cursor]
+                    cursor += 1
+                    let pxCG = Float(x) + 0.5
+                    let sdf = roundedRectSDF(dx: abs(pxCG - cx), dy: dy, innerHX: innerHX, innerHY: innerHY, radius: r)
+                    let cov = min(1.0, max(0.0, 0.5 - sdf))
+                    if cov >= 0.996 {
+                        continue
+                    } else if cov <= 0.004 {
+                        row32[x] = bgPx
+                    } else {
+                        let aQ = Int((cov * 256.0).rounded())
+                        let invQ = 256 - aQ
+                        let fgPx = row32[x]
+                        let fb = Int(fgPx & 0xFF)
+                        let fg = Int((fgPx >> 8) & 0xFF)
+                        let fr = Int((fgPx >> 16) & 0xFF)
+                        let fa = Int((fgPx >> 24) & 0xFF)
+                        let bb = Int(bgPx & 0xFF)
+                        let bg = Int((bgPx >> 8) & 0xFF)
+                        let br = Int((bgPx >> 16) & 0xFF)
+                        let ba = Int((bgPx >> 24) & 0xFF)
+                        let ob = (fb * aQ + bb * invQ + 128) >> 8
+                        let og = (fg * aQ + bg * invQ + 128) >> 8
+                        let or_ = (fr * aQ + br * invQ + 128) >> 8
+                        let oa = (fa * aQ + ba * invQ + 128) >> 8
+                        row32[x] = UInt32(ob) | (UInt32(og) << 8) | (UInt32(or_) << 16) | (UInt32(oa) << 24)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draws an anti-aliased rounded-rect rim stroke directly onto `canvasBytes` using the exact analytic SDF,
+    /// avoiding CoreGraphics' `~8–10 MB` `MALLOC_LARGE` full-canvas stroke coverage mask (`0` heap allocations).
+    private static func drawAnalyticRoundedRectStroke(
+        rect: CGRect,
+        cornerRadius: CGFloat,
+        lineWidth: CGFloat,
+        r red: CGFloat,
+        g green: CGFloat,
+        b blue: CGFloat,
+        alpha: CGFloat,
+        canvasBytes: UnsafeMutablePointer<UInt8>,
+        bytesPerRow: Int,
+        outW: Int,
+        outH: Int
+    ) {
+        guard alpha > 0.002, lineWidth > 0.05 else { return }
+
+        let r = Float(max(0, min(cornerRadius, min(rect.width, rect.height) * 0.5)))
+        let halfW = Float(lineWidth * 0.5)
+        let reach = halfW + 1.0
+        let margin = Int(ceil(reach)) + 1
+
+        let bx0 = max(0, Int(floor(rect.minX)) - margin)
+        let bx1 = min(outW, Int(ceil(rect.maxX)) + margin)
+        let by0 = max(0, Int(floor(CGFloat(outH) - rect.maxY)) - margin)
+        let by1 = min(outH, Int(ceil(CGFloat(outH) - rect.minY)) + margin)
+        guard bx0 < bx1, by0 < by1 else { return }
+
+        let cx = Float(rect.midX)
+        let cyCG = Float(rect.midY)
+        let innerHX = max(0, Float(rect.width * 0.5) - r)
+        let innerHY = max(0, Float(rect.height * 0.5) - r)
+
+        let sB = Int((max(0, min(1, blue)) * 255.0).rounded())
+        let sG = Int((max(0, min(1, green)) * 255.0).rounded())
+        let sR = Int((max(0, min(1, red)) * 255.0).rounded())
+        let alphaScale256 = Float(max(0, min(1, alpha))) * 256.0
+
+        let cornerBandY = Int(ceil(r)) + margin + 1
+        let topBandEnd = min(by1, by0 + cornerBandY)
+        let botBandStart = max(topBandEnd, by1 - cornerBandY)
+        let sideBandX = margin * 2 + 2
+        let leftEdgeEnd = min(bx1, bx0 + sideBandX)
+        let rightEdgeStart = max(leftEdgeEnd, bx1 - sideBandX)
+
+        @inline(__always)
+        func blendPixel(_ row32: UnsafeMutablePointer<UInt32>, x: Int, aQ: Int) {
+            if aQ <= 0 { return }
+            let inv = 256 - aQ
+            let px = row32[x]
+            let ob = (Int(px & 0xFF) * inv + sB * aQ + 128) >> 8
+            let og = (Int((px >> 8) & 0xFF) * inv + sG * aQ + 128) >> 8
+            let or_ = (Int((px >> 16) & 0xFF) * inv + sR * aQ + 128) >> 8
+            row32[x] = UInt32(ob) | (UInt32(og) << 8) | (UInt32(or_) << 16) | (px & 0xFF00_0000)
+        }
+
+        @inline(__always)
+        func renderSpan(row32: UnsafeMutablePointer<UInt32>, dy: Float, x0: Int, x1: Int) {
+            for x in x0..<x1 {
+                let pxCG = Float(x) + 0.5
+                let sdf = roundedRectSDF(dx: abs(pxCG - cx), dy: dy, innerHX: innerHX, innerHY: innerHY, radius: r)
+                let dist = abs(sdf)
+                if dist < halfW + 0.5 {
+                    let cov = min(1.0, max(0.0, (halfW + 0.5) - dist))
+                    blendPixel(row32, x: x, aQ: min(256, Int((cov * alphaScale256).rounded())))
+                }
+            }
+        }
+
+        for y in by0..<by1 {
+            let pyCG = Float(outH - 1 - y) + 0.5
+            let dy = abs(pyCG - cyCG)
+            let row32 = UnsafeMutableRawPointer(canvasBytes.advanced(by: y * bytesPerRow))
+                .assumingMemoryBound(to: UInt32.self)
+            if y < topBandEnd || y >= botBandStart {
+                renderSpan(row32: row32, dy: dy, x0: bx0, x1: bx1)
+            } else {
+                renderSpan(row32: row32, dy: dy, x0: bx0, x1: leftEdgeEnd)
+                renderSpan(row32: row32, dy: dy, x0: rightEdgeStart, x1: bx1)
+            }
         }
     }
 

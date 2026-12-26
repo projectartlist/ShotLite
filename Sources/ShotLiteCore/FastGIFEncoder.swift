@@ -268,18 +268,18 @@ public final class FastGIFEncoder: @unchecked Sendable {
         private(set) var inMemoryData: Data?
         private(set) var totalBytesWritten: Int = 0
         private(set) var writeError: Error?
-        private let flushThreshold = 65_536
+        private let flushThreshold = 16_384
 
         init(outputURL: URL?) throws {
             if let url = outputURL {
                 FileManager.default.createFile(atPath: url.path, contents: nil)
                 self.fileHandle = try FileHandle(forWritingTo: url)
                 self.inMemoryData = nil
-                self.buffer.reserveCapacity(flushThreshold + 4096)
+                self.buffer.reserveCapacity(flushThreshold + 1024)
             } else {
                 self.fileHandle = nil
                 self.inMemoryData = Data()
-                self.buffer.reserveCapacity(flushThreshold + 4096)
+                self.buffer.reserveCapacity(flushThreshold + 1024)
             }
         }
 
@@ -344,6 +344,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
 
         func close() {
             flush()
+            buffer.removeAll(keepingCapacity: false)
             try? fileHandle?.close()
         }
     }
@@ -353,23 +354,49 @@ public final class FastGIFEncoder: @unchecked Sendable {
     private final class LZWCompressor {
         private static let tableMask = 8191
         private static let tableCapacity = 8192
+        // 32 KB stamp + 32 KB keys + 16 KB values = 80 KB in one munmap-backed DirectPageBuffer (0 KB MALLOC_LARGE)
+        private static let storageBytes = tableCapacity * (MemoryLayout<UInt32>.stride * 2 + MemoryLayout<UInt16>.stride)
 
-        private var stamp = [UInt32](repeating: 0, count: tableCapacity)
-        private var keys = [UInt32](repeating: 0, count: tableCapacity)
-        private var values = [UInt16](repeating: 0, count: tableCapacity)
+        private var storage: DirectPageBuffer?
         private var currentGen: UInt32 = 1
-
         private var subBlock = [UInt8](repeating: 0, count: 256)
 
+        deinit {
+            releaseStorage()
+        }
+
+        func releaseStorage() {
+            storage?.unmap()
+            storage = nil
+            currentGen = 1
+        }
+
+        private func ensureStorage() -> UnsafeMutableRawPointer? {
+            if let existing = storage?.mutableRawPointer {
+                return existing
+            }
+            guard let buf = DirectPageBuffer(byteCount: Self.storageBytes),
+                  let ptr = buf.mutableRawPointer else {
+                return nil
+            }
+            storage = buf
+            currentGen = 1
+            return ptr
+        }
+
         func compress(indices: UnsafePointer<UInt8>, count: Int, to sink: ByteSink) {
-            guard count > 0 else { return }
+            guard count > 0, let rawBase = ensureStorage() else { return }
+
+            let st = rawBase.assumingMemoryBound(to: UInt32.self)
+            let ky = rawBase.advanced(by: Self.tableCapacity * MemoryLayout<UInt32>.stride).assumingMemoryBound(to: UInt32.self)
+            let vl = rawBase.advanced(by: Self.tableCapacity * MemoryLayout<UInt32>.stride * 2).assumingMemoryBound(to: UInt16.self)
 
             // Minimum LZW code size = 8
             sink.writeByte(8)
 
             currentGen &+= 1
             if currentGen == 0 {
-                for i in 0..<Self.tableCapacity { stamp[i] = 0 }
+                memset(st, 0, Self.tableCapacity * MemoryLayout<UInt32>.stride)
                 currentGen = 1
             }
 
@@ -386,93 +413,84 @@ public final class FastGIFEncoder: @unchecked Sendable {
 
             subBlock.withUnsafeMutableBufferPointer { sbBuf in
                 let sb = sbBuf.baseAddress!
-                stamp.withUnsafeMutableBufferPointer { stBuf in
-                    keys.withUnsafeMutableBufferPointer { kyBuf in
-                        values.withUnsafeMutableBufferPointer { vlBuf in
-                            let st = stBuf.baseAddress!
-                            let ky = kyBuf.baseAddress!
-                            let vl = vlBuf.baseAddress!
 
-                            @inline(__always)
-                            func emitCode(_ code: Int, _ width: Int) {
-                                bitAccum |= (UInt64(code) << UInt64(bitCount))
-                                bitCount += width
-                                while bitCount >= 8 {
-                                    sb[subLen + 1] = UInt8(truncatingIfNeeded: bitAccum)
-                                    subLen += 1
-                                    bitAccum >>= 8
-                                    bitCount -= 8
-                                    if subLen == 255 {
-                                        sb[0] = 255
-                                        sink.writeBytes(UnsafeBufferPointer(start: sb, count: 256))
-                                        subLen = 0
-                                    }
-                                }
-                            }
-
-                            emitCode(clearCode, codeSize)
-
-                            var prefix = Int(indices[0])
-                            var i = 1
-                            while i < count {
-                                let k = Int(indices[i])
-                                let pairKey = UInt32((prefix << 8) | k)
-                                var slot = Int((pairKey &* 0x9E37_79B1) >> 19) & Self.tableMask
-
-                                var foundCode = -1
-                                while true {
-                                    if st[slot] != gen {
-                                        break
-                                    }
-                                    if ky[slot] == pairKey {
-                                        foundCode = Int(vl[slot])
-                                        break
-                                    }
-                                    slot = (slot + 1) & Self.tableMask
-                                }
-
-                                if foundCode >= 0 {
-                                    prefix = foundCode
-                                } else {
-                                    emitCode(prefix, codeSize)
-                                    if nextCode < 4096 {
-                                        st[slot] = gen
-                                        ky[slot] = pairKey
-                                        vl[slot] = UInt16(nextCode)
-                                        if nextCode == maxCodeForSize && codeSize < 12 {
-                                            codeSize += 1
-                                            maxCodeForSize <<= 1
-                                        }
-                                        nextCode += 1
-                                    } else {
-                                        emitCode(clearCode, codeSize)
-                                        gen &+= 1
-                                        if gen == 0 {
-                                            for z in 0..<Self.tableCapacity { st[z] = 0 }
-                                            gen = 1
-                                        }
-                                        codeSize = 9
-                                        maxCodeForSize = 512
-                                        nextCode = 258
-                                    }
-                                    prefix = k
-                                }
-                                i += 1
-                            }
-
-                            emitCode(prefix, codeSize)
-                            emitCode(eoiCode, codeSize)
-
-                            if bitCount > 0 {
-                                sb[subLen + 1] = UInt8(truncatingIfNeeded: bitAccum)
-                                subLen += 1
-                            }
-                            if subLen > 0 {
-                                sb[0] = UInt8(subLen)
-                                sink.writeBytes(UnsafeBufferPointer(start: sb, count: subLen + 1))
-                            }
+                @inline(__always)
+                func emitCode(_ code: Int, _ width: Int) {
+                    bitAccum |= (UInt64(code) << UInt64(bitCount))
+                    bitCount += width
+                    while bitCount >= 8 {
+                        sb[subLen + 1] = UInt8(truncatingIfNeeded: bitAccum)
+                        subLen += 1
+                        bitAccum >>= 8
+                        bitCount -= 8
+                        if subLen == 255 {
+                            sb[0] = 255
+                            sink.writeBytes(UnsafeBufferPointer(start: sb, count: 256))
+                            subLen = 0
                         }
                     }
+                }
+
+                emitCode(clearCode, codeSize)
+
+                var prefix = Int(indices[0])
+                var i = 1
+                while i < count {
+                    let k = Int(indices[i])
+                    let pairKey = UInt32((prefix << 8) | k)
+                    var slot = Int((pairKey &* 0x9E37_79B1) >> 19) & Self.tableMask
+
+                    var foundCode = -1
+                    while true {
+                        if st[slot] != gen {
+                            break
+                        }
+                        if ky[slot] == pairKey {
+                            foundCode = Int(vl[slot])
+                            break
+                        }
+                        slot = (slot + 1) & Self.tableMask
+                    }
+
+                    if foundCode >= 0 {
+                        prefix = foundCode
+                    } else {
+                        emitCode(prefix, codeSize)
+                        if nextCode < 4096 {
+                            st[slot] = gen
+                            ky[slot] = pairKey
+                            vl[slot] = UInt16(nextCode)
+                            if nextCode == maxCodeForSize && codeSize < 12 {
+                                codeSize += 1
+                                maxCodeForSize <<= 1
+                            }
+                            nextCode += 1
+                        } else {
+                            emitCode(clearCode, codeSize)
+                            gen &+= 1
+                            if gen == 0 {
+                                memset(st, 0, Self.tableCapacity * MemoryLayout<UInt32>.stride)
+                                gen = 1
+                            }
+                            codeSize = 9
+                            maxCodeForSize = 512
+                            nextCode = 258
+                        }
+                        prefix = k
+                    }
+                    i += 1
+                }
+
+                emitCode(prefix, codeSize)
+                emitCode(eoiCode, codeSize)
+
+                if bitCount > 0 {
+                    sb[subLen + 1] = UInt8(truncatingIfNeeded: bitAccum)
+                    subLen += 1
+                }
+                if subLen > 0 {
+                    sb[0] = UInt8(subLen)
+                    sink.writeBytes(UnsafeBufferPointer(start: sb, count: subLen + 1))
                 }
             }
 
@@ -494,11 +512,39 @@ public final class FastGIFEncoder: @unchecked Sendable {
             var vol: Int = 0
         }
 
-        private var vwt = [Int64](repeating: 0, count: FastGIFEncoder.wuTotal)
-        private var vmr = [Int64](repeating: 0, count: FastGIFEncoder.wuTotal)
-        private var vmg = [Int64](repeating: 0, count: FastGIFEncoder.wuTotal)
-        private var vmb = [Int64](repeating: 0, count: FastGIFEncoder.wuTotal)
-        private var vm2 = [Double](repeating: 0, count: FastGIFEncoder.wuTotal)
+        // 5 × 35,937 × 8 bytes (~1.44 MB) packed into a single DirectPageBuffer (munmap on finalize/cancel -> 0 KB MALLOC_LARGE!)
+        private static let tableBytes = FastGIFEncoder.wuTotal * 8
+        private var storage: DirectPageBuffer?
+
+        deinit {
+            releaseStorage()
+        }
+
+        func releaseStorage() {
+            storage?.unmap()
+            storage = nil
+        }
+
+        private func ensureTables() -> (
+            wt: UnsafeMutablePointer<Int64>,
+            mr: UnsafeMutablePointer<Int64>,
+            mg: UnsafeMutablePointer<Int64>,
+            mb: UnsafeMutablePointer<Int64>,
+            m2: UnsafeMutablePointer<Double>
+        )? {
+            if storage == nil {
+                storage = DirectPageBuffer(byteCount: Self.tableBytes * 5)
+            }
+            guard let base = storage?.mutableRawPointer else { return nil }
+            let stride = Self.tableBytes
+            return (
+                wt: base.assumingMemoryBound(to: Int64.self),
+                mr: base.advanced(by: stride).assumingMemoryBound(to: Int64.self),
+                mg: base.advanced(by: stride * 2).assumingMemoryBound(to: Int64.self),
+                mb: base.advanced(by: stride * 3).assumingMemoryBound(to: Int64.self),
+                m2: base.advanced(by: stride * 4).assumingMemoryBound(to: Double.self)
+            )
+        }
 
         func quantize(
             bgra: UnsafePointer<UInt8>,
@@ -506,83 +552,70 @@ public final class FastGIFEncoder: @unchecked Sendable {
             palettePtr: UnsafeMutablePointer<UInt8>,
             lutPtr: UnsafeMutablePointer<UInt8>
         ) {
-            vwt.withUnsafeMutableBufferPointer { wtBuf in
-                vmr.withUnsafeMutableBufferPointer { mrBuf in
-                    vmg.withUnsafeMutableBufferPointer { mgBuf in
-                        vmb.withUnsafeMutableBufferPointer { mbBuf in
-                            vm2.withUnsafeMutableBufferPointer { m2Buf in
-                                let wt = wtBuf.baseAddress!
-                                let mr = mrBuf.baseAddress!
-                                let mg = mgBuf.baseAddress!
-                                let mb = mbBuf.baseAddress!
-                                let m2 = m2Buf.baseAddress!
+            guard let t = ensureTables() else { return }
+            let wt = t.wt
+            let mr = t.mr
+            let mg = t.mg
+            let mb = t.mb
+            let m2 = t.m2
 
-                                memset(wt, 0, FastGIFEncoder.wuTotal * MemoryLayout<Int64>.stride)
-                                memset(mr, 0, FastGIFEncoder.wuTotal * MemoryLayout<Int64>.stride)
-                                memset(mg, 0, FastGIFEncoder.wuTotal * MemoryLayout<Int64>.stride)
-                                memset(mb, 0, FastGIFEncoder.wuTotal * MemoryLayout<Int64>.stride)
-                                memset(m2, 0, FastGIFEncoder.wuTotal * MemoryLayout<Double>.stride)
+            memset(wt, 0, Self.tableBytes * 5)
 
-                                // Odd coprime stride caps 4K/8K sampling at ~131K–262K representative pixels (< 0.18 ms)
-                                // without column-aliasing even canvas widths like 3840, 2560, 1920, or 1280.
-                                let rawStep = max(1, pixelCount / 131_072)
-                                let sampleStep = rawStep <= 1 ? 1 : (rawStep | 1)
-                                var p = 0
-                                while p < pixelCount {
-                                    let off = p << 2
-                                    let b = Int(bgra[off])
-                                    let g = Int(bgra[off + 1])
-                                    let r = Int(bgra[off + 2])
-                                    let ind = (((r >> 3) + 1) * 33 + ((g >> 3) + 1)) * 33 + ((b >> 3) + 1)
-                                    wt[ind] &+= 1
-                                    mr[ind] &+= Int64(r)
-                                    mg[ind] &+= Int64(g)
-                                    mb[ind] &+= Int64(b)
-                                    m2[ind] += Double(r * r + g * g + b * b)
-                                    p += sampleStep
-                                }
+            // Odd coprime stride caps 4K/8K sampling at ~131K–262K representative pixels (< 0.18 ms)
+            // without column-aliasing even canvas widths like 3840, 2560, 1920, or 1280.
+            let rawStep = max(1, pixelCount / 131_072)
+            let sampleStep = rawStep <= 1 ? 1 : (rawStep | 1)
+            var p = 0
+            while p < pixelCount {
+                let off = p << 2
+                let b = Int(bgra[off])
+                let g = Int(bgra[off + 1])
+                let r = Int(bgra[off + 2])
+                let ind = (((r >> 3) + 1) * 33 + ((g >> 3) + 1)) * 33 + ((b >> 3) + 1)
+                wt[ind] &+= 1
+                mr[ind] &+= Int64(r)
+                mg[ind] &+= Int64(g)
+                mb[ind] &+= Int64(b)
+                m2[ind] += Double(r * r + g * g + b * b)
+                p += sampleStep
+            }
 
-                                var areaW = [Int64](repeating: 0, count: 33)
-                                var areaR = [Int64](repeating: 0, count: 33)
-                                var areaG = [Int64](repeating: 0, count: 33)
-                                var areaB = [Int64](repeating: 0, count: 33)
-                                var area2 = [Double](repeating: 0, count: 33)
+            var areaW = [Int64](repeating: 0, count: 33)
+            var areaR = [Int64](repeating: 0, count: 33)
+            var areaG = [Int64](repeating: 0, count: 33)
+            var areaB = [Int64](repeating: 0, count: 33)
+            var area2 = [Double](repeating: 0, count: 33)
 
-                                for r in 1...32 {
-                                    for z in 0...32 {
-                                        areaW[z] = 0; areaR[z] = 0; areaG[z] = 0; areaB[z] = 0; area2[z] = 0
-                                    }
-                                    for g in 1...32 {
-                                        var lineW: Int64 = 0
-                                        var lineR: Int64 = 0
-                                        var lineG: Int64 = 0
-                                        var lineB: Int64 = 0
-                                        var line2: Double = 0
-                                        for b in 1...32 {
-                                            let ind1 = (r * 33 + g) * 33 + b
-                                            lineW &+= wt[ind1]
-                                            lineR &+= mr[ind1]
-                                            lineG &+= mg[ind1]
-                                            lineB &+= mb[ind1]
-                                            line2 += m2[ind1]
+            for r in 1...32 {
+                for z in 0...32 {
+                    areaW[z] = 0; areaR[z] = 0; areaG[z] = 0; areaB[z] = 0; area2[z] = 0
+                }
+                for g in 1...32 {
+                    var lineW: Int64 = 0
+                    var lineR: Int64 = 0
+                    var lineG: Int64 = 0
+                    var lineB: Int64 = 0
+                    var line2: Double = 0
+                    for b in 1...32 {
+                        let ind1 = (r * 33 + g) * 33 + b
+                        lineW &+= wt[ind1]
+                        lineR &+= mr[ind1]
+                        lineG &+= mg[ind1]
+                        lineB &+= mb[ind1]
+                        line2 += m2[ind1]
 
-                                            areaW[b] &+= lineW
-                                            areaR[b] &+= lineR
-                                            areaG[b] &+= lineG
-                                            areaB[b] &+= lineB
-                                            area2[b] += line2
+                        areaW[b] &+= lineW
+                        areaR[b] &+= lineR
+                        areaG[b] &+= lineG
+                        areaB[b] &+= lineB
+                        area2[b] += line2
 
-                                            let ind0 = ((r - 1) * 33 + g) * 33 + b
-                                            wt[ind1] = wt[ind0] &+ areaW[b]
-                                            mr[ind1] = mr[ind0] &+ areaR[b]
-                                            mg[ind1] = mg[ind0] &+ areaG[b]
-                                            mb[ind1] = mb[ind0] &+ areaB[b]
-                                            m2[ind1] = m2[ind0] + area2[b]
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        let ind0 = ((r - 1) * 33 + g) * 33 + b
+                        wt[ind1] = wt[ind0] &+ areaW[b]
+                        mr[ind1] = mr[ind0] &+ areaR[b]
+                        mg[ind1] = mg[ind0] &+ areaG[b]
+                        mb[ind1] = mb[ind0] &+ areaB[b]
+                        m2[ind1] = m2[ind0] + area2[b]
                     }
                 }
             }
@@ -598,11 +631,11 @@ public final class FastGIFEncoder: @unchecked Sendable {
             while i < maxColors {
                 var boxA = cubes[next]
                 var boxB = cubes[i]
-                if cut(&boxA, &boxB) {
+                if cut(&boxA, &boxB, wt: wt, mr: mr, mg: mg, mb: mb) {
                     cubes[next] = boxA
                     cubes[i] = boxB
-                    vv[next] = boxA.vol > 1 ? variance(boxA) : 0.0
-                    vv[i] = boxB.vol > 1 ? variance(boxB) : 0.0
+                    vv[next] = boxA.vol > 1 ? variance(boxA, wt: wt, mr: mr, mg: mg, mb: mb, m2: m2) : 0.0
+                    vv[i] = boxB.vol > 1 ? variance(boxB, wt: wt, mr: mr, mg: mg, mb: mb, m2: m2) : 0.0
                 } else {
                     vv[next] = 0.0
                     i -= 1
@@ -630,12 +663,12 @@ public final class FastGIFEncoder: @unchecked Sendable {
 
             for k in 0..<colorCount {
                 let box = cubes[k]
-                let weight = volume(box, vwt)
+                let weight = volume(box, wt)
                 let palIdx = UInt8(k)
                 if weight > 0 {
-                    let cr = UInt8(clamping: Int((volume(box, vmr) + weight / 2) / weight))
-                    let cg = UInt8(clamping: Int((volume(box, vmg) + weight / 2) / weight))
-                    let cb = UInt8(clamping: Int((volume(box, vmb) + weight / 2) / weight))
+                    let cr = UInt8(clamping: Int((volume(box, mr) + weight / 2) / weight))
+                    let cg = UInt8(clamping: Int((volume(box, mg) + weight / 2) / weight))
+                    let cb = UInt8(clamping: Int((volume(box, mb) + weight / 2) / weight))
                     palettePtr[k * 3] = cr
                     palettePtr[k * 3 + 1] = cg
                     palettePtr[k * 3 + 2] = cb
@@ -658,7 +691,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         }
 
         @inline(__always)
-        private func volume(_ c: Box, _ m: [Int64]) -> Int64 {
+        private func volume(_ c: Box, _ m: UnsafePointer<Int64>) -> Int64 {
             m[wuInd(c.r1, c.g1, c.b1)]
                 - m[wuInd(c.r1, c.g1, c.b0)]
                 - m[wuInd(c.r1, c.g0, c.b1)]
@@ -670,7 +703,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         }
 
         @inline(__always)
-        private func bottom(_ c: Box, _ dir: Int, _ m: [Int64]) -> Int64 {
+        private func bottom(_ c: Box, _ dir: Int, _ m: UnsafePointer<Int64>) -> Int64 {
             switch dir {
             case 2:
                 return -m[wuInd(c.r0, c.g1, c.b1)] + m[wuInd(c.r0, c.g1, c.b0)]
@@ -685,7 +718,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         }
 
         @inline(__always)
-        private func top(_ c: Box, _ dir: Int, _ pos: Int, _ m: [Int64]) -> Int64 {
+        private func top(_ c: Box, _ dir: Int, _ pos: Int, _ m: UnsafePointer<Int64>) -> Int64 {
             switch dir {
             case 2:
                 return m[wuInd(pos, c.g1, c.b1)] - m[wuInd(pos, c.g1, c.b0)]
@@ -699,21 +732,28 @@ public final class FastGIFEncoder: @unchecked Sendable {
             }
         }
 
-        private func variance(_ c: Box) -> Double {
-            let dr = Double(volume(c, vmr))
-            let dg = Double(volume(c, vmg))
-            let db = Double(volume(c, vmb))
-            let wt = Double(volume(c, vwt))
-            guard wt > 0 else { return 0.0 }
-            let xx = vm2[wuInd(c.r1, c.g1, c.b1)]
-                - vm2[wuInd(c.r1, c.g1, c.b0)]
-                - vm2[wuInd(c.r1, c.g0, c.b1)]
-                + vm2[wuInd(c.r1, c.g0, c.b0)]
-                - vm2[wuInd(c.r0, c.g1, c.b1)]
-                + vm2[wuInd(c.r0, c.g1, c.b0)]
-                + vm2[wuInd(c.r0, c.g0, c.b1)]
-                - vm2[wuInd(c.r0, c.g0, c.b0)]
-            return xx - (dr * dr + dg * dg + db * db) / wt
+        private func variance(
+            _ c: Box,
+            wt: UnsafePointer<Int64>,
+            mr: UnsafePointer<Int64>,
+            mg: UnsafePointer<Int64>,
+            mb: UnsafePointer<Int64>,
+            m2: UnsafePointer<Double>
+        ) -> Double {
+            let dr = Double(volume(c, mr))
+            let dg = Double(volume(c, mg))
+            let db = Double(volume(c, mb))
+            let w = Double(volume(c, wt))
+            guard w > 0 else { return 0.0 }
+            let xx = m2[wuInd(c.r1, c.g1, c.b1)]
+                - m2[wuInd(c.r1, c.g1, c.b0)]
+                - m2[wuInd(c.r1, c.g0, c.b1)]
+                + m2[wuInd(c.r1, c.g0, c.b0)]
+                - m2[wuInd(c.r0, c.g1, c.b1)]
+                + m2[wuInd(c.r0, c.g1, c.b0)]
+                + m2[wuInd(c.r0, c.g0, c.b1)]
+                - m2[wuInd(c.r0, c.g0, c.b0)]
+            return xx - (dr * dr + dg * dg + db * db) / w
         }
 
         private func maximize(
@@ -724,25 +764,29 @@ public final class FastGIFEncoder: @unchecked Sendable {
             wholeR: Int64,
             wholeG: Int64,
             wholeB: Int64,
-            wholeW: Int64
+            wholeW: Int64,
+            wt: UnsafePointer<Int64>,
+            mr: UnsafePointer<Int64>,
+            mg: UnsafePointer<Int64>,
+            mb: UnsafePointer<Int64>
         ) -> (cutPos: Int, maxVal: Double) {
-            let baseR = bottom(c, dir, vmr)
-            let baseG = bottom(c, dir, vmg)
-            let baseB = bottom(c, dir, vmb)
-            let baseW = bottom(c, dir, vwt)
+            let baseR = bottom(c, dir, mr)
+            let baseG = bottom(c, dir, mg)
+            let baseB = bottom(c, dir, mb)
+            let baseW = bottom(c, dir, wt)
 
             var bestMax = 0.0
             var bestCut = -1
             guard first < last else { return (-1, -1.0) }
 
             for i in first..<last {
-                let halfW = baseW + top(c, dir, i, vwt)
+                let halfW = baseW + top(c, dir, i, wt)
                 let restW = wholeW - halfW
                 if halfW <= 0 || restW <= 0 { continue }
 
-                let halfR = Double(baseR + top(c, dir, i, vmr))
-                let halfG = Double(baseG + top(c, dir, i, vmg))
-                let halfB = Double(baseB + top(c, dir, i, vmb))
+                let halfR = Double(baseR + top(c, dir, i, mr))
+                let halfG = Double(baseG + top(c, dir, i, mg))
+                let halfB = Double(baseB + top(c, dir, i, mb))
                 let temp1 = (halfR * halfR + halfG * halfG + halfB * halfB) / Double(halfW)
 
                 let restR = Double(wholeR) - halfR
@@ -759,15 +803,22 @@ public final class FastGIFEncoder: @unchecked Sendable {
             return (bestCut, bestMax)
         }
 
-        private func cut(_ set1: inout Box, _ set2: inout Box) -> Bool {
-            let wholeR = volume(set1, vmr)
-            let wholeG = volume(set1, vmg)
-            let wholeB = volume(set1, vmb)
-            let wholeW = volume(set1, vwt)
+        private func cut(
+            _ set1: inout Box,
+            _ set2: inout Box,
+            wt: UnsafePointer<Int64>,
+            mr: UnsafePointer<Int64>,
+            mg: UnsafePointer<Int64>,
+            mb: UnsafePointer<Int64>
+        ) -> Bool {
+            let wholeR = volume(set1, mr)
+            let wholeG = volume(set1, mg)
+            let wholeB = volume(set1, mb)
+            let wholeW = volume(set1, wt)
 
-            let (cutR, maxR) = maximize(set1, dir: 2, first: set1.r0 + 1, last: set1.r1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW)
-            let (cutG, maxG) = maximize(set1, dir: 1, first: set1.g0 + 1, last: set1.g1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW)
-            let (cutB, maxB) = maximize(set1, dir: 0, first: set1.b0 + 1, last: set1.b1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW)
+            let (cutR, maxR) = maximize(set1, dir: 2, first: set1.r0 + 1, last: set1.r1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW, wt: wt, mr: mr, mg: mg, mb: mb)
+            let (cutG, maxG) = maximize(set1, dir: 1, first: set1.g0 + 1, last: set1.g1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW, wt: wt, mr: mr, mg: mg, mb: mb)
+            let (cutB, maxB) = maximize(set1, dir: 0, first: set1.b0 + 1, last: set1.b1, wholeR: wholeR, wholeG: wholeG, wholeB: wholeB, wholeW: wholeW, wt: wt, mr: mr, mg: mg, mb: mb)
 
             let dir: Int
             if maxR >= maxG && maxR >= maxB {
@@ -1146,6 +1197,8 @@ public final class FastGIFEncoder: @unchecked Sendable {
         localPaletteFrame = nil
         localLUTFrame?.releaseStorage()
         localLUTFrame = nil
+        quantizer.releaseStorage()
+        lzw.releaseStorage()
 
         sourceHashLock.lock()
         prevSourceRowHashes.removeAll(keepingCapacity: false)

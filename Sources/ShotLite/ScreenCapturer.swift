@@ -71,14 +71,33 @@ enum ScreenCapturer {
     private static func installScreenObserverIfNeeded() {
         guard !didInstallScreenObserver else { return }
         didInstallScreenObserver = true
+
+        let handleInvalidation: @Sendable (Notification) -> Void = { _ in
+            MainActor.assumeIsolated {
+                invalidateDisplayCache()
+                MemoryStats.reclaimUnusedMemory()
+            }
+        }
+
         NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification,
             object: nil,
-            queue: .main
-        ) { _ in
-            MainActor.assumeIsolated {
-                invalidateDisplayCache()
-            }
+            queue: .main,
+            using: handleInvalidation
+        )
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.didWakeNotification,
+        ] {
+            wsCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main,
+                using: handleInvalidation
+            )
         }
     }
 
@@ -282,12 +301,20 @@ enum ScreenCapturer {
     /// Reusable ScreenCaptureKit session bound to a single display so Scrolling Capture, Re-Shoot,
     /// and Studio Clip Recorder can grab hardware-cropped frames without re-querying `SCShareableContent`.
     final class DisplayCaptureSession: @unchecked Sendable {
+        let displayID: CGDirectDisplayID
         let filter: SCContentFilter
         let screenFrame: CGRect
         let scaleFactor: CGFloat
         let colorSpaceName: CFString
 
-        fileprivate init(filter: SCContentFilter, screenFrame: CGRect, scaleFactor: CGFloat, colorSpaceName: CFString) {
+        fileprivate init(
+            displayID: CGDirectDisplayID,
+            filter: SCContentFilter,
+            screenFrame: CGRect,
+            scaleFactor: CGFloat,
+            colorSpaceName: CFString
+        ) {
+            self.displayID = displayID
             self.filter = filter
             self.screenFrame = screenFrame
             self.scaleFactor = scaleFactor
@@ -344,6 +371,7 @@ enum ScreenCapturer {
             exceptingWindows: []
         )
         return DisplayCaptureSession(
+            displayID: targetID,
             filter: filter,
             screenFrame: screen.frame,
             scaleFactor: screen.backingScaleFactor,

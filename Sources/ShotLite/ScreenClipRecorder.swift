@@ -119,6 +119,7 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
     private var frameCounter: Int = 0
     private var isAcceptingFrames = true
     private var didTriggerMaxCap = false
+    private var didReportStreamError = false
 
     private var maxDurationSeconds: Double {
         60.0
@@ -359,10 +360,14 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                 }
 
                 let fallbackThumb = self.firstThumbnail ?? Self.makeBlankFallbackImage(width: self.width, height: self.height)
+                self.firstThumbnail = nil
 
                 switch self.format {
                 case .mp4:
                     guard let writer = self.assetWriter, let input = self.videoInput else {
+                        self.assetWriter = nil
+                        self.videoInput = nil
+                        self.adaptor = nil
                         continuation.resume(throwing: CaptureError.captureFailed("Video encoder unavailable."))
                         return
                     }
@@ -370,22 +375,34 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                         if writer.status == .writing {
                             writer.cancelWriting()
                         }
+                        self.assetWriter = nil
+                        self.videoInput = nil
+                        self.adaptor = nil
+                        MemoryStats.reclaimUnusedMemory()
                         continuation.resume(throwing: CaptureError.captureFailed(
                             L10n.text(en: "Clip was too short to capture frames.", tr: "Klip kare yakalamak için çok kısa sürdü.")
                         ))
                         return
                     }
                     guard writer.status == .writing else {
-                        continuation.resume(throwing: CaptureError.captureFailed(
-                            writer.error?.localizedDescription ?? "MP4 video writer failed during capture."
-                        ))
+                        let errMsg = writer.error?.localizedDescription ?? "MP4 video writer failed during capture."
+                        self.assetWriter = nil
+                        self.videoInput = nil
+                        self.adaptor = nil
+                        MemoryStats.reclaimUnusedMemory()
+                        continuation.resume(throwing: CaptureError.captureFailed(errMsg))
                         return
                     }
                     input.markAsFinished()
                     let outURL = self.outputURL
                     let pxSize = CGSize(width: self.width, height: self.height)
                     nonisolated(unsafe) let writerRef = writer
+                    // Release sink's strong references (including CVPixelBufferPool adaptor) deterministically
+                    self.assetWriter = nil
+                    self.videoInput = nil
+                    self.adaptor = nil
                     writerRef.finishWriting {
+                        MemoryStats.reclaimUnusedMemory()
                         if writerRef.status == .completed {
                             continuation.resume(returning: RecordedClipOutput(
                                 tempFileURL: outURL,
@@ -406,12 +423,14 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
                     let encoder = self.gifEncoder
                     self.gifEncoder = nil
                     guard count > 0, let encoder else {
+                        MemoryStats.reclaimUnusedMemory()
                         continuation.resume(throwing: CaptureError.captureFailed(
                             L10n.text(en: "Clip was too short to capture frames.", tr: "Klip kare yakalamak için çok kısa sürdü.")
                         ))
                         return
                     }
                     guard encoder.finalizeToFile() else {
+                        MemoryStats.reclaimUnusedMemory()
                         continuation.resume(throwing: CaptureError.captureFailed("Failed to finalize streaming GIF."))
                         return
                     }
@@ -429,7 +448,12 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
     }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
-        onStreamError(error)
+        queue.async {
+            self.isAcceptingFrames = false
+            guard !self.didReportStreamError else { return }
+            self.didReportStreamError = true
+            self.onStreamError(error)
+        }
     }
 
     func abortAndDiscard() {
@@ -734,6 +758,8 @@ final class ScreenClipRecorder {
     private var localMouseMonitor: Any?
     private var globalKeyMonitor: Any?
     private var localKeyMonitor: Any?
+    private var lifecycleObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     private var targetRect: CGRect = .zero
     private weak var targetScreen: NSScreen?
@@ -786,6 +812,7 @@ final class ScreenClipRecorder {
         buildRecordingFrame(for: clamped)
         buildRecordingHUD(for: clamped, on: screen, format: format, showClicks: showClicks, showKeys: showKeys)
         installEventMonitors()
+        installLifecycleObservers()
 
         Task { @MainActor [weak self] in
             guard let self, self.isStartingOrRunning, self.sessionToken == token else { return }
@@ -819,7 +846,8 @@ final class ScreenClipRecorder {
                     onStreamError: { [weak self] _ in
                         Task { @MainActor [weak self] in
                             guard let self, self.sessionToken == token, self.isStartingOrRunning else { return }
-                            self.stopRecording()
+                            ScreenCapturer.invalidateDisplayCache()
+                            self.stopRecording(fromSystemInterruption: true)
                         }
                     }
                 )
@@ -840,6 +868,7 @@ final class ScreenClipRecorder {
                 try await scStream.startCapture()
 
                 guard self.isStartingOrRunning, !self.isStopping, self.sessionToken == token else {
+                    try? scStream.removeStreamOutput(streamSink, type: .screen)
                     try? await scStream.stopCapture()
                     streamSink.abortAndDiscard()
                     return
@@ -856,26 +885,29 @@ final class ScreenClipRecorder {
                     try? FileManager.default.removeItem(at: pendingOutURL)
                 }
                 guard self.sessionToken == token else { return }
-                let errScreen = self.targetScreen ?? screen
+                let errScreen = Self.resolveLiveScreen(preferred: self.targetScreen ?? screen)
                 let cancelCb = self.onCancel
                 self.tearDown(discardSink: true)
-                ToastHUD.shared.show(
-                    message: error.localizedDescription,
-                    symbolName: "xmark.circle.fill",
-                    accent: .error,
-                    on: errScreen
-                )
+                if let errScreen {
+                    ToastHUD.shared.show(
+                        message: error.localizedDescription,
+                        symbolName: "xmark.circle.fill",
+                        accent: .error,
+                        on: errScreen
+                    )
+                }
                 cancelCb?()
             }
         }
     }
 
-    func stopRecording() {
+    func stopRecording(fromSystemInterruption: Bool = false) {
         guard isStartingOrRunning, !isStopping else { return }
         isStopping = true
         let token = sessionToken
         stopUITimer()
         removeEventMonitors()
+        removeLifecycleObservers()
         framePanel?.orderOut(nil)
         hudPanel?.orderOut(nil)
 
@@ -883,12 +915,15 @@ final class ScreenClipRecorder {
         let activeSink = sink
         let done = onComplete
         let cancelCb = onCancel
-        let errScreen = targetScreen ?? NSScreen.main
+        let preferredScreen = targetScreen
         stream = nil
         sink = nil
 
         Task { @MainActor [weak self] in
             if let activeStream {
+                if let activeSink {
+                    try? activeStream.removeStreamOutput(activeSink, type: .screen)
+                }
                 try? await activeStream.stopCapture()
             }
             guard let self, self.sessionToken == token else {
@@ -913,7 +948,7 @@ final class ScreenClipRecorder {
                 activeSink.abortAndDiscard()
                 guard self.sessionToken == token else { return }
                 self.tearDown(discardSink: false)
-                if let errScreen {
+                if !fromSystemInterruption, let errScreen = Self.resolveLiveScreen(preferred: preferredScreen) {
                     ToastHUD.shared.show(
                         message: error.localizedDescription,
                         symbolName: "xmark.circle.fill",
@@ -937,6 +972,9 @@ final class ScreenClipRecorder {
 
         Task {
             if let activeStream {
+                if let activeSink {
+                    try? activeStream.removeStreamOutput(activeSink, type: .screen)
+                }
                 try? await activeStream.stopCapture()
             }
             activeSink?.abortAndDiscard()
@@ -947,11 +985,70 @@ final class ScreenClipRecorder {
     /// Synchronous teardown used strictly in `applicationWillTerminate` before temp directory deletion.
     func cancelForTermination() {
         guard isStartingOrRunning else { return }
+        let activeStream = stream
         let activeSink = sink
         sink = nil
         stream = nil
+        if let activeStream, let activeSink {
+            try? activeStream.removeStreamOutput(activeSink, type: .screen)
+        }
         tearDown(discardSink: false)
         activeSink?.abortAndDiscardSynchronously()
+    }
+
+    private func installLifecycleObservers() {
+        removeLifecycleObservers()
+
+        let handleInterruption: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.isStartingOrRunning, !self.isStopping else { return }
+                ScreenCapturer.invalidateDisplayCache()
+                self.stopRecording(fromSystemInterruption: true)
+            }
+        }
+
+        let appObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main,
+            using: handleInterruption
+        )
+        lifecycleObservers.append(appObserver)
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.didWakeNotification,
+        ] {
+            let obs = wsCenter.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main,
+                using: handleInterruption
+            )
+            workspaceObservers.append(obs)
+        }
+    }
+
+    private func removeLifecycleObservers() {
+        for obs in lifecycleObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        lifecycleObservers.removeAll(keepingCapacity: false)
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in workspaceObservers {
+            wsCenter.removeObserver(obs)
+        }
+        workspaceObservers.removeAll(keepingCapacity: false)
+    }
+
+    private static func resolveLiveScreen(preferred: NSScreen?) -> NSScreen? {
+        if let preferred, NSScreen.screens.contains(preferred) {
+            return preferred
+        }
+        return NSScreen.main ?? NSScreen.screens.first
     }
 
     private static func computeOutputDimensions(
@@ -1344,6 +1441,7 @@ final class ScreenClipRecorder {
     private func tearDown(discardSink: Bool) {
         stopUITimer()
         removeEventMonitors()
+        removeLifecycleObservers()
 
         if discardSink {
             sink?.abortAndDiscard()

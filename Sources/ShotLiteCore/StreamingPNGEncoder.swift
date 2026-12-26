@@ -22,9 +22,70 @@ public final class StreamingPNGEncoder {
         case rgbaStraight
     }
 
+    private final class DirectPageMemorySink {
+        private var buffer: DirectPageBuffer
+        private(set) var count: Int = 0
+        private var consumed: Bool = false
+
+        init?(initialCapacity: Int) {
+            let cap = max(DirectPageBuffer.kernelPageSize, initialCapacity)
+            guard let buf = DirectPageBuffer(byteCount: cap) else { return nil }
+            self.buffer = buf
+        }
+
+        deinit {
+            if !consumed {
+                buffer.unmap()
+            }
+        }
+
+        func append(_ ptr: UnsafePointer<UInt8>, count addCount: Int) -> Bool {
+            guard addCount > 0, !consumed else { return true }
+            let needed = count + addCount
+            if needed > buffer.mappedByteCount {
+                var newCap = buffer.mappedByteCount
+                while newCap < needed {
+                    let (doubled, ov) = newCap.multipliedReportingOverflow(by: 2)
+                    if ov { return false }
+                    newCap = doubled
+                }
+                guard let nextBuf = DirectPageBuffer(byteCount: newCap),
+                      let dst = nextBuf.mutableBytePointer else {
+                    return false
+                }
+                if count > 0, let src = buffer.mutableBytePointer {
+                    memcpy(dst, src, count)
+                }
+                buffer.unmap()
+                buffer = nextBuf
+            }
+            guard let dst = buffer.mutableBytePointer else { return false }
+            memcpy(dst.advanced(by: count), ptr, addCount)
+            count += addCount
+            return true
+        }
+
+        func finishData() -> Data? {
+            guard !consumed else { return nil }
+            consumed = true
+            if count == 0 {
+                buffer.unmap()
+                return Data()
+            }
+            // Small PNGs (<= 16 KB) copy cleanly into a compact Data and unmap the page buffer immediately.
+            // Larger PNGs transfer zero-copy mmap ownership so they NEVER enter libmalloc MALLOC_LARGE_CACHE!
+            if count <= 16_384, let ptr = buffer.mutableBytePointer {
+                let small = Data(bytes: ptr, count: count)
+                buffer.unmap()
+                return small
+            }
+            return buffer.consumeIntoData(validByteCount: count)
+        }
+    }
+
     private enum Sink {
         case file(FileHandle)
-        case memory(Data)
+        case memory(DirectPageMemorySink)
     }
 
     private static let pngSignature: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
@@ -82,9 +143,13 @@ public final class StreamingPNGEncoder {
             }
             self.sink = .file(fh)
         } else {
-            var data = Data()
-            data.reserveCapacity(min(4 * 1024 * 1024, max(16_384, width * min(height, 512))))
-            self.sink = .memory(data)
+            // Virtual pages fault lazily in hardware (0 KB physical RAM for untouched tail)
+            // and munmap deterministically on deallocation — zero MALLOC_LARGE_CACHE retention!
+            let estCap = min(4 * 1024 * 1024, max(65_536, width * min(height, 256)))
+            guard let memSink = DirectPageMemorySink(initialCapacity: estCap) else {
+                return nil
+            }
+            self.sink = .memory(memSink)
         }
 
         let rowBytes = width * 4
@@ -270,7 +335,6 @@ public final class StreamingPNGEncoder {
     @discardableResult
     public func finalize() -> Data? {
         guard !isClosed else {
-            if case .memory(let d) = sink, writeError == nil { return d }
             return nil
         }
         defer {
@@ -318,8 +382,8 @@ public final class StreamingPNGEncoder {
         writeChunk(type: [0x49, 0x45, 0x4E, 0x44], payload: [])
         guard writeError == nil else { return nil }
 
-        if case .memory(let d) = sink {
-            return d
+        if case .memory(let memSink) = sink {
+            return memSink.finishData()
         }
         return nil
     }
@@ -720,9 +784,10 @@ public final class StreamingPNGEncoder {
             } catch {
                 writeError = error
             }
-        case .memory(var data):
-            data.append(ptr, count: count)
-            sink = .memory(data)
+        case .memory(let memSink):
+            if !memSink.append(ptr, count: count) {
+                writeError = POSIXError(.ENOMEM)
+            }
         }
     }
 
