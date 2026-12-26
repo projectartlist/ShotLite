@@ -87,7 +87,10 @@ public final class ScrollStitcher {
         // aligns to `match.prevAnchorY` in `prevFrame`, where `prevAnchorY - currAnchorY == deltaPx`).
         // Fixed sticky headers above `currAnchorY` and fixed sticky footers below `prevAnchorY`
         // are naturally skipped in intermediate frames!
+        // If `match.prevAnchorY <= lastFrameStartY` (anchor selected above already-committed pixels),
+        // advance `lastFrameStartY` by `match.deltaPx` instead of resetting backwards to avoid duplicating strips.
         let prevCutEndY = min(prevFrame.height, match.prevAnchorY)
+        let effectiveCutEndY = max(lastFrameStartY, prevCutEndY)
         if prevCutEndY > lastFrameStartY {
             let copyH = prevCutEndY - lastFrameStartY
             let stripRect = CGRect(x: 0, y: lastFrameStartY, width: prevFrame.width, height: copyH)
@@ -107,7 +110,9 @@ public final class ScrollStitcher {
             }
         }
 
-        let newCurrStartY = max(0, prevCutEndY - acceptedDelta)
+        // Always subtract the true geometric `match.deltaPx` so seam alignment stays pixel-exact even
+        // when `maxTotalHeightPx` clamps the trailing tail at the bottom of the stitched canvas.
+        let newCurrStartY = max(0, effectiveCutEndY - match.deltaPx)
         lastFrame = frame
         lastLuma = luma
         lastFrameStartY = newCurrStartY

@@ -354,6 +354,8 @@ public enum ImageDiffEngine {
                 if dx == 0 && dy == 0 {
                     alignedAfter = after
                 } else if let shifted = makeShiftedDirectImage(
+                    beforeAlpha: before.alphaInfo,
+                    afterAlpha: after.alphaInfo,
                     bPtr: bPtr, bBPR: bBPR, bOff: bOffsets, bLayout: bLayout,
                     aPtr: aPtr, aBPR: aBPR, aOff: aOffsets, aLayout: aLayout,
                     width: w, height: h, dx: dx, dy: dy, colorSpace: cs
@@ -572,6 +574,8 @@ public enum ImageDiffEngine {
     }
 
     private static func makeShiftedDirectImage(
+        beforeAlpha: CGImageAlphaInfo,
+        afterAlpha: CGImageAlphaInfo,
         bPtr: UnsafePointer<UInt8>, bBPR: Int, bOff: ChannelOffsets, bLayout: FastPixelSampler.ChannelLayout,
         aPtr: UnsafePointer<UInt8>, aBPR: Int, aOff: ChannelOffsets, aLayout: FastPixelSampler.ChannelLayout,
         width w: Int, height h: Int, dx: Int, dy: Int,
@@ -596,7 +600,12 @@ public enum ImageDiffEngine {
         default:    outputIsBGRA = false
         }
 
-        if bLayout == aLayout && (outputIsBGRA || aLayout == .rgba(premultiplied: true) || aLayout == .rgba(premultiplied: false)) {
+        let expectedPremulAlpha: CGImageAlphaInfo = outputIsBGRA ? .premultipliedFirst : .premultipliedLast
+        let canRawCopy = (bLayout == aLayout)
+            && beforeAlpha == expectedPremulAlpha
+            && afterAlpha == expectedPremulAlpha
+
+        if canRawCopy {
             // Fast row-memcpy when before & after share exact byte layout
             for y in 0..<h {
                 memcpy(dstBase.advanced(by: y * rowBytes), bPtr.advanced(by: y * bBPR), rowBytes)
@@ -692,15 +701,13 @@ public enum ImageDiffEngine {
         let pw = Int(ceil(canvasW))
         let ph = Int(ceil(canvasH))
         let cardSpace = ImageEncoder.preferredRGBColorSpace(for: after)
-        guard let ctx = CGContext(
-            data: nil,
+        let cardBitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let canvas = DirectPageCanvas(
             width: pw,
             height: ph,
-            bitsPerComponent: 8,
-            bytesPerRow: pw * 4,
-            space: cardSpace,
-            bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        ) else {
+            colorSpace: cardSpace,
+            bitmapInfo: cardBitmapInfo
+        ), let ctx = canvas.context else {
             return nil
         }
 
@@ -724,7 +731,7 @@ public enum ImageDiffEngine {
         drawFramedShot(ctx: ctx, image: before, rect: beforeRect, cornerR: cornerR, label: bTitle, headerH: headerH, isAfter: false)
         drawFramedShot(ctx: ctx, image: after, rect: afterRect, cornerR: cornerR, label: aTitle, headerH: headerH, isAfter: true)
 
-        return ctx.makeImage()
+        return canvas.makeCGImage()
     }
 
     private static func drawFramedShot(

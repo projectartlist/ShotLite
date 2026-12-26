@@ -1,4 +1,5 @@
 import CoreGraphics
+import Darwin
 import Foundation
 import ShotLiteCore
 
@@ -40,29 +41,12 @@ enum OCRRunner {
             throw OCRError.helperNotFound
         }
         let path = fileURL.path
-        let outData = try await Task.detached(priority: .utility) {
-            let process = Process()
-            process.executableURL = helperURL
-            process.arguments = ["--boxes", "--file", path]
-
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-
-            try process.run()
-
-            let out = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let err = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            if process.terminationStatus != 0 {
-                let errText = String(data: err, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                throw OCRError.executionFailed(errText)
-            }
-            return out
-        }.value
+        let outData = try await runSubprocess(
+            helperURL: helperURL,
+            arguments: ["--boxes", "--file", path],
+            stdinData: nil,
+            priority: .utility
+        )
 
         guard !outData.isEmpty else { return [] }
         return try JSONDecoder().decode([OCRLineBox].self, from: outData)
@@ -73,44 +57,146 @@ enum OCRRunner {
             throw OCRError.helperNotFound
         }
 
-        return try await Task.detached(priority: .userInitiated) {
-            // Prepare zero-zlib raw BGRA frame off MainActor (saves ~150-300 ms PNG encode + decode)
-            guard let frameData = ImageEncoder.encodeRawBGRA(image, maxDimension: 2200)
+        // Prepare zero-zlib raw BGRA frame off MainActor (saves ~150-300 ms PNG encode + decode)
+        let frameData: Data = try await Task.detached(priority: .userInitiated) {
+            guard let prepared = ImageEncoder.encodeRawBGRA(image, maxDimension: 2200)
                     ?? ImageEncoder.encode(image, format: .png) else {
                 throw OCRError.encodingFailed
             }
-
-            let process = Process()
-            process.executableURL = helperURL
-            process.arguments = arguments
-
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
-            process.standardInput = stdinPipe
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
-
-            try process.run()
-
-            // Write asynchronously so large images never deadlock the pipe buffer
-            let writerQueue = DispatchQueue(label: "com.mert.ShotLite.ocr-stdin", qos: .userInitiated)
-            writerQueue.async {
-                try? stdinPipe.fileHandleForWriting.write(contentsOf: frameData)
-                try? stdinPipe.fileHandleForWriting.close()
-            }
-
-            let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-
-            if process.terminationStatus != 0 {
-                let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                throw OCRError.executionFailed(errText)
-            }
-
-            return outData
+            return prepared
         }.value
+
+        return try await runSubprocess(
+            helperURL: helperURL,
+            arguments: arguments,
+            stdinData: frameData,
+            priority: .userInitiated
+        )
+    }
+
+    /// Runs `ShotLiteOCR` with concurrent stdout/stderr draining (prevents 64 KB two-pipe deadlocks),
+    /// `F_SETNOSIGPIPE` on stdin (prevents SIGPIPE crashes if child exits early), and Swift Task cancellation cleanup.
+    private static func runSubprocess(
+        helperURL: URL,
+        arguments: [String],
+        stdinData: Data?,
+        priority: TaskPriority
+    ) async throws -> Data {
+        final class ProcessBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var process: Process?
+            private var cancelled = false
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
+            func attach(_ p: Process) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if cancelled { return false }
+                process = p
+                return true
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                let p = process
+                lock.unlock()
+                if let p, p.isRunning {
+                    p.terminate()
+                }
+            }
+        }
+
+        final class DataBox: @unchecked Sendable {
+            var data = Data()
+        }
+
+        let procBox = ProcessBox()
+        let qos: DispatchQoS.QoSClass = (priority == .utility) ? .utility : .userInitiated
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: qos).async {
+                    do {
+                        if procBox.isCancelled {
+                            throw CancellationError()
+                        }
+
+                        let process = Process()
+                        process.executableURL = helperURL
+                        process.arguments = arguments
+
+                        let stdoutPipe = Pipe()
+                        let stderrPipe = Pipe()
+                        let stdinPipe: Pipe? = stdinData != nil ? Pipe() : nil
+                        process.standardInput = stdinPipe ?? FileHandle.nullDevice
+                        process.standardOutput = stdoutPipe
+                        process.standardError = stderrPipe
+
+                        if let stdinPipe {
+                            _ = fcntl(stdinPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+                        }
+
+                        guard procBox.attach(process) else {
+                            throw CancellationError()
+                        }
+                        try process.run()
+
+                        // Close child-owned pipe ends in parent immediately so EOF is observed deterministically.
+                        if let stdinPipe {
+                            try? stdinPipe.fileHandleForReading.close()
+                        }
+                        try? stdoutPipe.fileHandleForWriting.close()
+                        try? stderrPipe.fileHandleForWriting.close()
+
+                        let ioGroup = DispatchGroup()
+
+                        if let stdinPipe, let payload = stdinData {
+                            ioGroup.enter()
+                            DispatchQueue.global(qos: .userInitiated).async {
+                                defer {
+                                    try? stdinPipe.fileHandleForWriting.close()
+                                    ioGroup.leave()
+                                }
+                                try? stdinPipe.fileHandleForWriting.write(contentsOf: payload)
+                            }
+                        }
+
+                        // Drain stderr concurrently while reading stdout so verbose framework logs can never deadlock the pipe.
+                        let errBox = DataBox()
+                        ioGroup.enter()
+                        DispatchQueue.global(qos: .utility).async {
+                            defer { ioGroup.leave() }
+                            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+                        }
+
+                        let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+                        ioGroup.wait()
+                        process.waitUntilExit()
+
+                        if procBox.isCancelled {
+                            throw CancellationError()
+                        }
+
+                        if process.terminationStatus != 0 {
+                            let errText = String(data: errBox.data, encoding: .utf8)?
+                                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                            throw OCRError.executionFailed(errText)
+                        }
+
+                        continuation.resume(returning: outData)
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        } onCancel: {
+            procBox.cancel()
+        }
     }
 
     private static func resolveHelperURL() -> URL? {

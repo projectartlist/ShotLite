@@ -24,6 +24,7 @@ public final class LosslessPinVault: @unchecked Sendable {
     private var compressedPNG: Data?
     private var displayImageRef: CGImage
     private var fullResCachedRef: CGImage?
+    private var stateGeneration: UInt64 = 0
 
     /// Creates a vault from `image`. If `maxDisplayWidth * maxDisplayHeight` is significantly smaller than
     /// `image.width * image.height` and `parkImmediately` is `true`, compresses losslessly and drops the full-res pages.
@@ -117,6 +118,7 @@ public final class LosslessPinVault: @unchecked Sendable {
         let cs = colorSpace
         let targetW = fullWidth
         let targetH = fullHeight
+        let capturedGen = stateGeneration
         lock.unlock()
 
         guard let png else { return fallback }
@@ -131,7 +133,9 @@ public final class LosslessPinVault: @unchecked Sendable {
 
         if keepInflated {
             lock.lock()
-            fullResCachedRef = decoded
+            if stateGeneration == capturedGen {
+                fullResCachedRef = decoded
+            }
             lock.unlock()
         }
         return decoded
@@ -165,6 +169,7 @@ public final class LosslessPinVault: @unchecked Sendable {
         if existingPNG == nil, let src = currentFull {
             if let png = StreamingPNGEncoder.encode(src) {
                 lock.lock()
+                stateGeneration &+= 1
                 compressedPNG = png
                 fullResCachedRef = nil
                 lock.unlock()
@@ -174,6 +179,7 @@ public final class LosslessPinVault: @unchecked Sendable {
 
         if existingPNG != nil {
             lock.lock()
+            stateGeneration &+= 1
             fullResCachedRef = nil
             lock.unlock()
         }
@@ -181,6 +187,7 @@ public final class LosslessPinVault: @unchecked Sendable {
 
     public func releaseAll() {
         lock.lock()
+        stateGeneration &+= 1
         fullResCachedRef = nil
         compressedPNG = nil
         lock.unlock()

@@ -71,16 +71,41 @@ public enum ImageEncoder {
         return sRGBSpace
     }
 
-    /// Returns `true` when `image` uses native macOS 32-bit little-endian BGRA8888 byte layout (`B, G, R, A`).
+    /// Returns `true` when `image` uses native macOS 32-bit little-endian BGRA8888 byte layout (`B, G, R, A`)
+    /// with premultiplied or opaque-skip alpha (straight unpremultiplied `.first` falls back to `CGContext`).
     @inline(__always)
     internal static func isDirectBGRA8888(_ image: CGImage) -> Bool {
         guard image.bitsPerComponent == 8, image.bitsPerPixel == 32 else { return false }
         let order = image.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue
         let alpha = image.alphaInfo
         if order == CGBitmapInfo.byteOrder32Little.rawValue {
-            return alpha == .premultipliedFirst || alpha == .first || alpha == .noneSkipFirst
+            return alpha == .premultipliedFirst || alpha == .noneSkipFirst
         }
         return false
+    }
+
+    @inline(__always)
+    private static func forceOpaqueBGRAAlpha(
+        base: UnsafeMutableRawPointer,
+        width: Int,
+        height: Int,
+        bytesPerRow: Int
+    ) {
+        let pairCount = width >> 1
+        let hasOdd = (width & 1) != 0
+        for row in 0..<height {
+            let rowPtr = base.advanced(by: row * bytesPerRow)
+            var i = 0
+            while i < pairCount {
+                let off = i * 8
+                let w = rowPtr.loadUnaligned(fromByteOffset: off, as: UInt64.self) | 0xFF00_0000_FF00_0000
+                rowPtr.storeBytes(of: w, toByteOffset: off, as: UInt64.self)
+                i &+= 1
+            }
+            if hasOdd {
+                rowPtr.storeBytes(of: UInt8(255), toByteOffset: width * 4 - 1, as: UInt8.self)
+            }
+        }
     }
 
     /// Fast BGRA8888 rasterizer using Apple Silicon `vImageScale_ARGB8888` (`kvImageHighQualityResampling` Lanczos-5)
@@ -155,6 +180,9 @@ public enum ImageEncoder {
                 return vImageScale_ARGB8888(&srcBuf, &dstBuf, nil, flags) == kvImageNoError
             }
             if scaledZeroCopy == true {
+                if image.alphaInfo == .noneSkipFirst {
+                    forceOpaqueBGRAAlpha(base: dstBase, width: dstWidth, height: dstHeight, bytesPerRow: dstBytesPerRow)
+                }
                 return true
             }
         }

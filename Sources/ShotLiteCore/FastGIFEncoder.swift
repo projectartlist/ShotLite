@@ -881,6 +881,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
     private var canvasInitialized = false
     private var producerClosed = false
     private var workerRunning = false
+    private var inFlightProducers = 0
     private var isFinalized = false
     private var freeSlotIndices: [Int] = []
     private var queuedJobs: [QueuedJob] = []
@@ -1011,13 +1012,13 @@ public final class FastGIFEncoder: @unchecked Sendable {
             for y in 0..<srcH {
                 let rowBytesPtr = baseAddress.advanced(by: y * srcBPR)
                 var h: UInt64 = 0xCBF2_9CE4_8422_2325 ^ UInt64(y &* 0x9E37_79B1)
-                let words = rowBytesPtr.assumingMemoryBound(to: UInt64.self)
                 var i = 0
                 while i + 4 <= rowWordCount {
-                    let w0 = words[i]
-                    let w1 = words[i + 1]
-                    let w2 = words[i + 2]
-                    let w3 = words[i + 3]
+                    let off = i * 8
+                    let w0 = rowBytesPtr.loadUnaligned(fromByteOffset: off, as: UInt64.self)
+                    let w1 = rowBytesPtr.loadUnaligned(fromByteOffset: off + 8, as: UInt64.self)
+                    let w2 = rowBytesPtr.loadUnaligned(fromByteOffset: off + 16, as: UInt64.self)
+                    let w3 = rowBytesPtr.loadUnaligned(fromByteOffset: off + 24, as: UInt64.self)
                     h = (h ^ (w0 &* 0x9E37_79B9_7F4A_7C15)) &* 0xBF58_476D_1CE4_E5B9
                     h = (h ^ (w1 &* 0x94D0_49BB_1331_11EB)) &* 0x9E37_79B9_7F4A_7C15
                     h ^= (w2 << 13) | (w2 >> 51)
@@ -1025,11 +1026,12 @@ public final class FastGIFEncoder: @unchecked Sendable {
                     i += 4
                 }
                 while i < rowWordCount {
-                    h = (h ^ words[i]) &* 0x9E37_79B9_7F4A_7C15
+                    let w = rowBytesPtr.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)
+                    h = (h ^ w) &* 0x9E37_79B9_7F4A_7C15
                     i += 1
                 }
                 if hasOddTailPixel {
-                    let tail32 = rowBytesPtr.advanced(by: rowWordCount * 8).assumingMemoryBound(to: UInt32.self)[0]
+                    let tail32 = rowBytesPtr.loadUnaligned(fromByteOffset: rowWordCount * 8, as: UInt32.self)
                     h = (h ^ UInt64(tail32)) &* 0x9E37_79B9_7F4A_7C15
                 }
                 if hashes[y] != h {
@@ -1130,7 +1132,9 @@ public final class FastGIFEncoder: @unchecked Sendable {
         while let dropped = queuedJobs.popLast() {
             freeSlotIndices.append(dropped.slotIndex)
         }
-        while workerRunning {
+        // Wake any producer thread blocked waiting for a free ring slot so it exits cleanly.
+        queueCondition.broadcast()
+        while workerRunning || inFlightProducers > 0 {
             queueCondition.wait()
         }
         isFinalized = true
@@ -1152,7 +1156,8 @@ public final class FastGIFEncoder: @unchecked Sendable {
             return
         }
         producerClosed = true
-        while workerRunning || !queuedJobs.isEmpty {
+        queueCondition.broadcast()
+        while workerRunning || !queuedJobs.isEmpty || inFlightProducers > 0 {
             queueCondition.wait()
         }
         isFinalized = true
@@ -1255,6 +1260,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         let targetBuffer = ringSlots[slotIndex]
         let dstW = canvasWidth
         let dstH = canvasHeight
+        inFlightProducers += 1
         queueCondition.unlock()
 
         // Scale/copy BGRA outside the lock — runs 100% in parallel with `workerQueue` Metal + LZW encoding!
@@ -1266,6 +1272,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         }
 
         queueCondition.lock()
+        inFlightProducers -= 1
         if !ok || producerClosed {
             freeSlotIndices.append(slotIndex)
             queueCondition.broadcast()
@@ -1278,6 +1285,7 @@ public final class FastGIFEncoder: @unchecked Sendable {
         if shouldStartWorker {
             workerRunning = true
         }
+        queueCondition.broadcast()
         queueCondition.unlock()
 
         if shouldStartWorker {

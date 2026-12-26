@@ -32,6 +32,7 @@ public final class DirectPageBuffer: @unchecked Sendable {
     private let lock = NSLock()
     private var basePtr: UnsafeMutableRawPointer?
     private var registeredProviderKey: UInt = 0
+    private var isConsumed: Bool = false
 
     public static let kernelPageSize: Int = {
         let sz = Int(getpagesize())
@@ -63,20 +64,27 @@ public final class DirectPageBuffer: @unchecked Sendable {
         self.basePtr = validPtr
     }
 
-    /// Raw mutable pointer while the mapping is alive (`nil` only after explicit `unmap()` or consumption).
+    /// Raw mutable pointer while the mapping is alive and unconsumed (`nil` after `unmap()` or consumption).
     public var mutableRawPointer: UnsafeMutableRawPointer? {
-        basePtr
+        lock.lock()
+        defer { lock.unlock() }
+        return isConsumed ? nil : basePtr
     }
 
     public var mutableBytePointer: UnsafeMutablePointer<UInt8>? {
-        basePtr?.assumingMemoryBound(to: UInt8.self)
+        mutableRawPointer?.assumingMemoryBound(to: UInt8.self)
     }
 
-    /// Explicitly unmaps the virtual memory pages right now, returning 100% of physical pages to XNU.
-    /// Idempotent and thread-safe.
+    /// Explicitly unmaps unconsumed virtual memory pages right now, returning 100% of physical pages to XNU.
+    /// Idempotent and thread-safe. If ownership has already been transferred via `consumeIntoData` or
+    /// `consumeIntoCGImage`, this is a safe no-op so live `Data`/`CGImage` consumers can never hit use-after-free.
     public func unmap() {
+        releaseMapping(force: false)
+    }
+
+    private func releaseMapping(force: Bool) {
         lock.lock()
-        guard let ptr = basePtr else {
+        guard let ptr = basePtr, (force || !isConsumed) else {
             lock.unlock()
             return
         }
@@ -95,28 +103,31 @@ public final class DirectPageBuffer: @unchecked Sendable {
         _ = munmap(ptr, len)
     }
 
-    /// Transfers zero-copy ownership of the mapped pages into a `Data` value covering `0..<validByteCount`.
+    /// Transfers one-shot zero-copy ownership of the mapped pages into a `Data` value covering `0..<validByteCount`.
     /// When the returned `Data` (and all slices) deallocate, `munmap` returns the physical pages immediately.
+    /// Calling this (or `consumeIntoCGImage`) a second time safely returns `nil`.
     public func consumeIntoData(validByteCount: Int? = nil) -> Data? {
-        let count = min(requestedByteCount, max(0, validByteCount ?? requestedByteCount))
+        let count = min(mappedByteCount, max(0, validByteCount ?? requestedByteCount))
         lock.lock()
-        guard let ptr = basePtr else {
+        guard !isConsumed, let ptr = basePtr else {
             lock.unlock()
             return nil
         }
+        isConsumed = true
         lock.unlock()
 
         return Data(
             bytesNoCopy: ptr,
             count: count,
             deallocator: .custom { [self] _, _ in
-                self.unmap()
+                self.releaseMapping(force: true)
             }
         )
     }
 
-    /// Transfers zero-copy ownership of the mapped pages into a `CGImage`.
+    /// Transfers one-shot zero-copy ownership of the mapped pages into a `CGImage`.
     /// When the `CGImage` and any derived CoreGraphics references release, `munmap` unmaps the pages immediately.
+    /// Calling this (or `consumeIntoData`) a second time safely returns `nil`.
     public func consumeIntoCGImage(
         width: Int,
         height: Int,
@@ -131,10 +142,11 @@ public final class DirectPageBuffer: @unchecked Sendable {
         guard !overflow, needed <= mappedByteCount else { return nil }
 
         lock.lock()
-        guard let ptr = basePtr else {
+        guard !isConsumed, let ptr = basePtr else {
             lock.unlock()
             return nil
         }
+        isConsumed = true
         lock.unlock()
 
         let retained = Unmanaged.passRetained(self)
@@ -145,9 +157,12 @@ public final class DirectPageBuffer: @unchecked Sendable {
             releaseData: { info, _, _ in
                 guard let info else { return }
                 let owner = Unmanaged<DirectPageBuffer>.fromOpaque(info).takeRetainedValue()
-                owner.unmap()
+                owner.releaseMapping(force: true)
             }
         ) else {
+            lock.lock()
+            isConsumed = false
+            lock.unlock()
             retained.release()
             return nil
         }
@@ -224,7 +239,7 @@ public final class DirectPageBuffer: @unchecked Sendable {
     }
 
     deinit {
-        unmap()
+        releaseMapping(force: true)
     }
 }
 
@@ -236,7 +251,7 @@ public final class DirectPageCanvas {
     public let bytesPerRow: Int
     public let colorSpace: CGColorSpace
     public let bitmapInfo: CGBitmapInfo
-    public let buffer: DirectPageBuffer
+    private let buffer: DirectPageBuffer
     public private(set) var context: CGContext?
 
     public init?(

@@ -20,6 +20,7 @@ public final class StreamingPNGEncoder {
         case bgraOpaque
         case rgbaPremultiplied
         case rgbaStraight
+        case rgbaOpaque
     }
 
     private final class DirectPageMemorySink {
@@ -600,6 +601,29 @@ public final class StreamingPNGEncoder {
         case .rgbaStraight:
             memcpy(dst, src, pixelCount * 4)
 
+        case .rgbaOpaque:
+            var i = 0
+            while i + 2 <= pixelCount {
+                let off = i * 4
+                dst[off]     = src[off]
+                dst[off + 1] = src[off + 1]
+                dst[off + 2] = src[off + 2]
+                dst[off + 3] = 255
+                dst[off + 4] = src[off + 4]
+                dst[off + 5] = src[off + 5]
+                dst[off + 6] = src[off + 6]
+                dst[off + 7] = 255
+                i += 2
+            }
+            while i < pixelCount {
+                let off = i * 4
+                dst[off]     = src[off]
+                dst[off + 1] = src[off + 1]
+                dst[off + 2] = src[off + 2]
+                dst[off + 3] = 255
+                i += 1
+            }
+
         case .bgraOpaque:
             var i = 0
             // 2-pixels-per-iteration SWAR R<->B swap with forced A=255
@@ -696,7 +720,7 @@ public final class StreamingPNGEncoder {
             switch alpha {
             case .premultipliedLast: return .rgbaPremultiplied
             case .last:              return .rgbaStraight
-            case .noneSkipLast:      return .rgbaStraight
+            case .noneSkipLast:      return .rgbaOpaque
             default:                 return nil
             }
         }

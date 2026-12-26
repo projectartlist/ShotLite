@@ -221,12 +221,16 @@ public enum AnnotationRenderer {
         _ = vImageBoxConvolve_ARGB8888(&bufB, &bufA, scratch, 0, 0, kh, kw, nil, convFlags)
         _ = vImageBoxConvolve_ARGB8888(&bufA, &bufB, scratch, 0, 0, kh, kw, nil, convFlags)
 
+        let outBitmapInfo: UInt32 = (didDirectScale && sourceImage.alphaInfo == .noneSkipFirst)
+            ? (CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+            : bitmapInfo
+
         return pageB.consumeIntoCGImage(
             width: w,
             height: h,
             bytesPerRow: rowBytes,
             colorSpace: colorSpace,
-            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            bitmapInfo: CGBitmapInfo(rawValue: outBitmapInfo),
             shouldInterpolate: true,
             intent: .defaultIntent
         )

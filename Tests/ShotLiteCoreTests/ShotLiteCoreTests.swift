@@ -1779,4 +1779,328 @@ struct ShotLiteCoreTests {
         let rescuedPNG = try Data(contentsOf: rescuedScrollURL)
         #expect(rescuedPNG.prefix(8) == Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]))
     }
+
+    @Test("DirectPageBuffer enforces one-shot ownership, safe unmap after consume, and mapped-capacity consumeIntoData")
+    func directPageBufferOwnershipAndTruncationGuards() throws {
+        // 1. Double consumeIntoData must return nil on second call and unmap() must not invalidate live Data
+        let buf1 = try #require(DirectPageBuffer(byteCount: 20_000))
+        let p1 = try #require(buf1.mutableBytePointer)
+        for i in 0..<24_000 {
+            p1[i] = UInt8(truncatingIfNeeded: (i &* 37) ^ 0xA5)
+        }
+        // validByteCount > requestedByteCount (20_000) but <= mappedByteCount (32_768 on 16K pages) must NOT truncate!
+        let data1 = try #require(buf1.consumeIntoData(validByteCount: 24_000))
+        #expect(data1.count == 24_000)
+        #expect(data1[23_999] == UInt8(truncatingIfNeeded: (23_999 &* 37) ^ 0xA5))
+        #expect(buf1.mutableRawPointer == nil)
+        #expect(buf1.consumeIntoData(validByteCount: 16) == nil)
+        // Calling unmap() after ownership transfer must be a safe no-op (no UAF on live Data)
+        buf1.unmap()
+        #expect(data1[0] == 0xA5)
+        #expect(data1[23_999] == UInt8(truncatingIfNeeded: (23_999 &* 37) ^ 0xA5))
+
+        // 2. Double DirectPageCanvas.makeCGImage() must return nil on second call
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let canvas = try #require(DirectPageCanvas(width: 64, height: 64, colorSpace: cs))
+        let img1 = try #require(canvas.makeCGImage())
+        #expect(img1.width == 64 && img1.height == 64)
+        #expect(canvas.makeCGImage() == nil)
+    }
+
+    @Test("StreamingPNGEncoder preserves opaque RGBX (noneSkipLast) alpha and never truncates non-page-aligned odd widths")
+    func streamingPNGRGBXOpaqueAndOddWidthNonTruncation() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        // 1. RGBX (noneSkipLast) with 0x00 in the ignored 4th byte must encode with opaque alpha = 255
+        let w = 48, h = 48
+        var rgbx = [UInt8](repeating: 0, count: w * h * 4)
+        for i in 0..<(w * h) {
+            rgbx[i * 4 + 0] = 220 // R
+            rgbx[i * 4 + 1] = 80  // G
+            rgbx[i * 4 + 2] = 40  // B
+            rgbx[i * 4 + 3] = 0   // Ignored X byte (0!)
+        }
+        let rgbxData = Data(rgbx)
+        let provider = try #require(CGDataProvider(data: rgbxData as CFData))
+        let rgbxImage = try #require(CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let pngData = try #require(StreamingPNGEncoder.encode(rgbxImage))
+        let src = try #require(CGImageSourceCreateWithData(pngData as CFData, nil))
+        let decoded = try #require(CGImageSourceCreateImageAtIndex(src, 0, nil))
+        var rgbaOut = [UInt8](repeating: 0, count: 4)
+        let ctx = try #require(CGContext(
+            data: &rgbaOut,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        ctx.draw(decoded, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(rgbaOut[3] == 255)
+        #expect(abs(Int(rgbaOut[0]) - 220) <= 1)
+        #expect(abs(Int(rgbaOut[1]) - 80) <= 1)
+        #expect(abs(Int(rgbaOut[2]) - 40) <= 1)
+
+        // 2. Non-page-aligned odd-width noisy image whose PNG size lands between initial estCap and mappedByteCount
+        let nw = 313, nh = 260
+        let nCanvas = try #require(DirectPageCanvas(width: nw, height: nh, colorSpace: cs))
+        let nPtr = try #require(nCanvas.mutableBytePointer)
+        var rng: UInt64 = 0x1234_5678_9ABC_DEF0
+        for y in 0..<nh {
+            let row = nPtr.advanced(by: y * nCanvas.bytesPerRow)
+            for x in 0..<nw {
+                rng ^= rng << 13
+                rng ^= rng >> 7
+                rng ^= rng << 17
+                row[x * 4 + 0] = UInt8(truncatingIfNeeded: rng)
+                row[x * 4 + 1] = UInt8(truncatingIfNeeded: rng >> 8)
+                row[x * 4 + 2] = UInt8(truncatingIfNeeded: rng >> 16)
+                row[x * 4 + 3] = 255
+            }
+        }
+        let noisyImg = try #require(nCanvas.makeCGImage())
+        let noisyPNG = try #require(StreamingPNGEncoder.encode(noisyImg))
+        // Must end with PNG IEND chunk signature ("IEND" + CRC 0xAE426082) and decode cleanly!
+        let iendTail: [UInt8] = [0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82]
+        #expect(Array(noisyPNG.suffix(12)) == iendTail)
+        let noisySrc = try #require(CGImageSourceCreateWithData(noisyPNG as CFData, nil))
+        let noisyDecoded = try #require(CGImageSourceCreateImageAtIndex(noisySrc, 0, nil))
+        #expect(noisyDecoded.width == nw && noisyDecoded.height == nh)
+    }
+
+    @Test("FastGIFEncoder survives concurrent producer/cancel/finalize races and odd-width 4-byte aligned BGRA rows")
+    func fastGIFConcurrentCancelAndOddWidthBGRATest() throws {
+        // 1. Odd-width tightly packed BGRA (width=301 -> srcBPR=1204, odd rows only 4-byte aligned)
+        let ow = 301, oh = 121, obpr = ow * 4
+        var oddBytes = [UInt8](repeating: 0, count: obpr * oh)
+        let encOdd = try FastGIFEncoder(outputURL: nil, maxDimension: 301)
+        for f in 0..<3 {
+            for y in 0..<oh {
+                let rowOff = y * obpr
+                for x in 0..<ow {
+                    oddBytes[rowOff + x * 4 + 0] = UInt8((x &+ f &* 41) & 0xFF)
+                    oddBytes[rowOff + x * 4 + 1] = UInt8((y &+ f &* 29) & 0xFF)
+                    oddBytes[rowOff + x * 4 + 2] = UInt8(((x ^ y) &+ f &* 17) & 0xFF)
+                    oddBytes[rowOff + x * 4 + 3] = 255
+                }
+            }
+            oddBytes.withUnsafeBytes { raw in
+                encOdd.addBGRAFrame(
+                    baseAddress: raw.baseAddress!,
+                    width: ow,
+                    height: oh,
+                    bytesPerRow: obpr,
+                    presentationTimeSeconds: Double(f) * 0.1,
+                    coalesceIfBusy: false
+                )
+            }
+        }
+        let oddGIF = try #require(encOdd.finalize(trailingFrameDuration: 0.1))
+        #expect(String(decoding: oddGIF.prefix(6), as: UTF8.self) == "GIF89a")
+        #expect(oddGIF.last == 0x3B)
+
+        // 2. Concurrent producer threads racing against cancel() and finalize() across 20 rounds (zero UAF/deadlock)
+        let w = 240, h = 160, bpr = w * 4
+        var frameA = [UInt8](repeating: 0x33, count: bpr * h)
+        var frameB = [UInt8](repeating: 0xCC, count: bpr * h)
+        for i in stride(from: 3, to: bpr * h, by: 4) {
+            frameA[i] = 255
+            frameB[i] = 255
+        }
+        let snapA = frameA
+        let snapB = frameB
+        let q1 = DispatchQueue(label: "test.fastgif.prod1", attributes: .concurrent)
+        let q2 = DispatchQueue(label: "test.fastgif.prod2", attributes: .concurrent)
+        for round in 0..<20 {
+            let enc = try FastGIFEncoder(outputURL: nil, maxDimension: 240)
+            let group = DispatchGroup()
+            group.enter()
+            q1.async {
+                defer { group.leave() }
+                snapA.withUnsafeBytes { raw in
+                    for k in 0..<12 {
+                        enc.addBGRAFrame(
+                            baseAddress: raw.baseAddress!,
+                            width: w,
+                            height: h,
+                            bytesPerRow: bpr,
+                            presentationTimeSeconds: Double(k) * 0.05,
+                            coalesceIfBusy: (round % 2 == 0)
+                        )
+                    }
+                }
+            }
+            group.enter()
+            q2.async {
+                defer { group.leave() }
+                snapB.withUnsafeBytes { raw in
+                    for k in 0..<12 {
+                        enc.addBGRAFrame(
+                            baseAddress: raw.baseAddress!,
+                            width: w,
+                            height: h,
+                            bytesPerRow: bpr,
+                            presentationTimeSeconds: Double(k) * 0.05 + 0.025,
+                            coalesceIfBusy: (round % 2 == 0)
+                        )
+                    }
+                }
+            }
+            usleep(UInt32((round % 5) * 400))
+            if round % 2 == 0 {
+                enc.cancel()
+            } else {
+                _ = enc.finalize(trailingFrameDuration: 0.05)
+            }
+            group.wait()
+        }
+    }
+
+    @Test("ScrollStitcher never duplicates strips when subsequent anchor is above previous seam")
+    func scrollStitcherNoDuplicationOnUpperAnchor() throws {
+        // Construct a tall synthetic page (240 x 700) where:
+        // - Lower band [350..450] has high contrast (picked as anchor on frame 1->2)
+        // - Upper band [180..260] has high contrast, and lower band scrolls out or gets calmer on frame 2->3
+        let w = 240
+        let viewH = 400
+        let totalDocH = 600
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+        func renderSlice(scrollY: Int) throws -> CGImage {
+            let canvas = try #require(DirectPageCanvas(width: w, height: viewH, colorSpace: cs))
+            let ptr = try #require(canvas.mutableBytePointer)
+            for y in 0..<viewH {
+                let docY = scrollY + y
+                let row = ptr.advanced(by: y * canvas.bytesPerRow)
+                for x in 0..<w {
+                    // Distinct horizontal + vertical frequency per document row so exact delta is unambiguous
+                    let band = docY / 16
+                    let r = UInt8((band * 53 + x * 3) & 0xFF)
+                    let g = UInt8((docY * 7 + (x / 8) * 31) & 0xFF)
+                    let b = UInt8(((docY * 13) ^ (x * 5)) & 0xFF)
+                    // Make high-contrast horizontal stripe patterns stronger at docY 290..350 and 210..270
+                    let boost: UInt8 = (docY >= 290 && docY < 350) ? ((docY % 2 == 0) ? 240 : 16)
+                                     : (docY >= 210 && docY < 270) ? ((docY % 3 == 0) ? 235 : 20)
+                                     : r
+                    row[x * 4 + 0] = b
+                    row[x * 4 + 1] = g
+                    row[x * 4 + 2] = boost
+                    row[x * 4 + 3] = 255
+                }
+            }
+            return try #require(canvas.makeCGImage())
+        }
+
+        let stitcher = ScrollStitcher(maxTotalHeightPx: 4000)
+        #expect(stitcher.append(frame: try renderSlice(scrollY: 0)) == .firstFrame(totalHeight: viewH))
+
+        var expectedTotal = viewH
+        var lastScrollY = 0
+        for step in stride(from: 12, through: totalDocH - viewH, by: 12) {
+            lastScrollY = step
+            let status = stitcher.append(frame: try renderSlice(scrollY: step))
+            if case .stitched(let delta, let total) = status {
+                #expect(abs(delta - 12) <= 1)
+                expectedTotal += delta
+                #expect(abs(total - expectedTotal) <= 2)
+            } else {
+                Issue.record("Expected .stitched at scrollY=\(step), got \(status)")
+            }
+        }
+        let finalImg = try #require(stitcher.buildStitchedImage())
+        #expect(abs(finalImg.height - (viewH + lastScrollY)) <= 2)
+    }
+
+    @Test("noneSkipFirst (BGRX with zeroed 4th byte) stays opaque through encodeRawBGRA, blur tile, and ImageDiffEngine shift")
+    func noneSkipFirstZeroAlphaOpaquePipelineTest() throws {
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let w = 64, h = 64
+
+        func makeBGRXZeroAlpha(shiftX: Int) throws -> CGImage {
+            var bytes = [UInt8](repeating: 0, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let off = (y * w + x) * 4
+                    let inBox = (x >= 16 + shiftX && x < 40 + shiftX && y >= 16 && y < 40)
+                    bytes[off + 0] = inBox ? 40 : 180   // B
+                    bytes[off + 1] = inBox ? 160 : 90   // G
+                    bytes[off + 2] = inBox ? 230 : 50   // R
+                    bytes[off + 3] = 0                  // Ignored X byte = 0!
+                }
+            }
+            let data = Data(bytes)
+            let provider = try #require(CGDataProvider(data: data as CFData))
+            return try #require(CGImage(
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: w * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            ))
+        }
+
+        let bgrxA = try makeBGRXZeroAlpha(shiftX: 0)
+        let bgrxB = try makeBGRXZeroAlpha(shiftX: 3)
+
+        // 1. encodeRawBGRA -> decodeRawBGRA must produce opaque pixels (alpha = 255)
+        let rawData = try #require(ImageEncoder.encodeRawBGRA(bgrxA))
+        let decodedRaw = try #require(ImageEncoder.decodeRawBGRA(rawData))
+        let rawCF = try #require(decodedRaw.dataProvider?.data)
+        let rawPtr = try #require(CFDataGetBytePtr(rawCF))
+        #expect(rawPtr[3] == 255)
+
+        // 2. AnnotationRenderer.makeBlurTile must draw opaque pixels (not 100% transparent!)
+        let blurTile = try #require(AnnotationRenderer.makeBlurTile(
+            for: CGRect(x: 8, y: 8, width: 48, height: 48),
+            radius: 10,
+            sourceImage: bgrxA,
+            viewSize: CGSize(width: w, height: h)
+        ))
+        var probe = [UInt8](repeating: 0, count: 4)
+        let pCtx = try #require(CGContext(
+            data: &probe,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        pCtx.draw(blurTile, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(probe[3] == 255)
+
+        // 3. ImageDiffEngine auto-aligned shift must produce an opaque alignedAfterImage
+        let diff = try #require(ImageDiffEngine.computeDiff(before: bgrxA, after: bgrxB, autoAlign: true, maxAlignmentShift: 6))
+        var diffProbe = [UInt8](repeating: 0, count: 4)
+        let dCtx = try #require(CGContext(
+            data: &diffProbe,
+            width: 1,
+            height: 1,
+            bitsPerComponent: 8,
+            bytesPerRow: 4,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        dCtx.draw(diff.alignedAfterImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+        #expect(diffProbe[3] == 255)
+    }
 }

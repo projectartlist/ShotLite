@@ -581,21 +581,18 @@ private final class ClipStreamSink: NSObject, SCStreamOutput, SCStreamDelegate, 
         }
 
         let bitmapInfo = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
-        guard let ctx = CGContext(
-            data: nil,
+        guard let canvas = DirectPageCanvas(
             width: outW,
             height: outH,
-            bitsPerComponent: 8,
-            bytesPerRow: outW * 4,
-            space: sRGBSpace,
+            colorSpace: sRGBSpace,
             bitmapInfo: bitmapInfo
-        ) else {
+        ), let ctx = canvas.context else {
             return nil
         }
         ctx.interpolationQuality = .medium
         ctx.draw(srcImg, in: CGRect(x: 0, y: 0, width: outW, height: outH))
         drawOverlays(in: ctx, width: CGFloat(outW), height: CGFloat(outH), overlays: overlays, now: now)
-        return ctx.makeImage()
+        return canvas.makeCGImage()
     }
 
     private static func wrapReadOnlyCGImage(_ pixelBuffer: CVPixelBuffer) -> CGImage? {
@@ -782,6 +779,11 @@ final class ScreenClipRecorder {
         onComplete: @escaping (RecordedClipOutput) -> Void,
         onCancel: @escaping () -> Void
     ) {
+        if isStopping {
+            // Do not cancel an in-flight finalization and silently delete the user's finished recording.
+            onCancel()
+            return
+        }
         if isStartingOrRunning {
             cancelRecording()
         }

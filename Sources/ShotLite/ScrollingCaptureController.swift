@@ -33,6 +33,7 @@ final class ScrollingCaptureController {
     private var isFinishing = false
     private var isRunning = false
     private var consecutiveGrabFailures = 0
+    private var sessionToken = UUID()
 
     private var scrollMonitor: Any?
     private var globalKeyMonitor: Any?
@@ -61,6 +62,11 @@ final class ScrollingCaptureController {
         onComplete: @escaping (StreamedCaptureResult, CGRect, NSScreen) -> Void,
         onCancel: @escaping () -> Void
     ) {
+        if isFinishing {
+            // Do not interrupt an in-flight PNG stitch finalization or let its completion tear down a new session.
+            onCancel()
+            return
+        }
         cancel(notifyCallback: false)
 
         let clamped = screenRect.intersection(screen.frame)
@@ -69,6 +75,8 @@ final class ScrollingCaptureController {
             return
         }
 
+        let token = UUID()
+        self.sessionToken = token
         self.targetRect = clamped
         self.targetScreen = screen
         self.onComplete = onComplete
@@ -86,14 +94,15 @@ final class ScrollingCaptureController {
         installLifecycleObservers()
 
         Task { @MainActor [weak self] in
-            guard let self, self.isRunning else { return }
+            guard let self, self.isRunning, self.sessionToken == token else { return }
             do {
                 let s = try await ScreenCapturer.startSession(for: screen)
-                guard self.isRunning else { return }
+                guard self.isRunning, !self.isFinishing, self.sessionToken == token else { return }
                 self.session = s
                 self.triggerFrameGrab()
                 self.startHeartbeatTimer()
             } catch {
+                guard self.sessionToken == token else { return }
                 self.cancel(notifyCallback: true)
                 ToastHUD.shared.show(
                     message: error.localizedDescription,
@@ -118,6 +127,7 @@ final class ScrollingCaptureController {
     private func finishCapture() {
         guard isRunning, !isFinishing else { return }
         isFinishing = true
+        let token = sessionToken
         stopInputAndTimers()
         session = nil
 
@@ -160,7 +170,13 @@ final class ScrollingCaptureController {
                     }
                 }
             }
-            self?.tearDown()
+            guard let self, self.sessionToken == token else {
+                if let streamed {
+                    try? FileManager.default.removeItem(at: streamed.pngFileURL)
+                }
+                return
+            }
+            self.tearDown()
             if let streamed {
                 done?(streamed, region, screen)
             } else {
@@ -452,11 +468,13 @@ final class ScrollingCaptureController {
         isGrabbing = true
         pendingGrab = false
         let rect = targetRect
+        let token = sessionToken
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 let frame = try await session.captureCropped(screenRect: rect)
+                guard self.sessionToken == token else { return }
                 self.consecutiveGrabFailures = 0
                 guard self.isRunning, !self.isFinishing else {
                     self.isGrabbing = false
@@ -472,7 +490,7 @@ final class ScrollingCaptureController {
 
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            guard let self else { return }
+                            guard let self, self.sessionToken == token else { return }
                             self.isGrabbing = false
                             guard self.isRunning, !self.isFinishing else { return }
 
@@ -501,6 +519,7 @@ final class ScrollingCaptureController {
                     }
                 }
             } catch {
+                guard self.sessionToken == token else { return }
                 self.isGrabbing = false
                 self.consecutiveGrabFailures += 1
                 if self.consecutiveGrabFailures >= 2 && self.isRunning && !self.isFinishing {
@@ -582,6 +601,7 @@ final class ScrollingCaptureController {
     }
 
     private func tearDown() {
+        sessionToken = UUID()
         isRunning = false
         isFinishing = false
         isGrabbing = false
