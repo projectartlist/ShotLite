@@ -4,7 +4,7 @@ import ImageIO
 import Testing
 @testable import ShotLiteCore
 
-@Suite("ShotLiteCore Tests")
+@Suite("ShotLiteCore Tests", .serialized)
 struct ShotLiteCoreTests {
 
     /// Builds a 4-quadrant 200x100 RGBA image (top-left=Red, top-right=Green, bottom-left=Blue, bottom-right=Yellow)
@@ -1783,21 +1783,25 @@ struct ShotLiteCoreTests {
     @Test("DirectPageBuffer enforces one-shot ownership, safe unmap after consume, and mapped-capacity consumeIntoData")
     func directPageBufferOwnershipAndTruncationGuards() throws {
         // 1. Double consumeIntoData must return nil on second call and unmap() must not invalidate live Data
-        let buf1 = try #require(DirectPageBuffer(byteCount: 20_000))
+        let page = DirectPageBuffer.kernelPageSize
+        let requested = page + 128
+        let buf1 = try #require(DirectPageBuffer(byteCount: requested))
+        let validCount = buf1.mappedByteCount - 64
+        #expect(validCount > requested && validCount <= buf1.mappedByteCount)
         let p1 = try #require(buf1.mutableBytePointer)
-        for i in 0..<24_000 {
+        for i in 0..<validCount {
             p1[i] = UInt8(truncatingIfNeeded: (i &* 37) ^ 0xA5)
         }
-        // validByteCount > requestedByteCount (20_000) but <= mappedByteCount (32_768 on 16K pages) must NOT truncate!
-        let data1 = try #require(buf1.consumeIntoData(validByteCount: 24_000))
-        #expect(data1.count == 24_000)
-        #expect(data1[23_999] == UInt8(truncatingIfNeeded: (23_999 &* 37) ^ 0xA5))
+        // validByteCount > requestedByteCount but <= mappedByteCount must NOT truncate on either 4 KB (x86_64) or 16 KB (arm64) pages!
+        let data1 = try #require(buf1.consumeIntoData(validByteCount: validCount))
+        #expect(data1.count == validCount)
+        #expect(data1[validCount - 1] == UInt8(truncatingIfNeeded: ((validCount - 1) &* 37) ^ 0xA5))
         #expect(buf1.mutableRawPointer == nil)
         #expect(buf1.consumeIntoData(validByteCount: 16) == nil)
         // Calling unmap() after ownership transfer must be a safe no-op (no UAF on live Data)
         buf1.unmap()
         #expect(data1[0] == 0xA5)
-        #expect(data1[23_999] == UInt8(truncatingIfNeeded: (23_999 &* 37) ^ 0xA5))
+        #expect(data1[validCount - 1] == UInt8(truncatingIfNeeded: ((validCount - 1) &* 37) ^ 0xA5))
 
         // 2. Double DirectPageCanvas.makeCGImage() must return nil on second call
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
