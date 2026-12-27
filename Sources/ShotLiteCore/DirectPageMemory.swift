@@ -196,9 +196,11 @@ public final class DirectPageBuffer: @unchecked Sendable {
         )
     }
 
-    /// Creates a zero-copy Apple Silicon Unified-Memory `MTLBuffer` directly backed by these page-aligned `mmap` pages.
+    /// Creates a zero-copy Unified-Memory `MTLBuffer` directly backed by these page-aligned `mmap` pages.
     /// Does NOT consume ownership automatically so the caller can call `unmap()` deterministically after releasing `MTLBuffer`.
+    /// Returns `nil` on discrete-GPU / non-unified devices where `storageModeShared` `bytesNoCopy` is unsupported.
     public func makeZeroCopyMetalBuffer(device: MTLDevice) -> MTLBuffer? {
+        guard device.hasUnifiedMemory else { return nil }
         lock.lock()
         guard let ptr = basePtr else {
             lock.unlock()

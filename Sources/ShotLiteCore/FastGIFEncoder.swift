@@ -141,7 +141,20 @@ public final class FastGIFEncoder: @unchecked Sendable {
 
         private init?() {
             guard let dev = MTLCreateSystemDefaultDevice(),
+                  dev.hasUnifiedMemory,
                   let queue = dev.makeCommandQueue() else {
+                return nil
+            }
+            // Probe zero-copy mmap -> MTLBuffer support once up front so discrete GPUs and headless/paravirt VMs
+            // that reject `bytesNoCopy` shared mappings cleanly fall back to bit-identical CPU quantization.
+            guard let probe = DirectPageBuffer(byteCount: DirectPageBuffer.kernelPageSize) else {
+                return nil
+            }
+            let supportsZeroCopy = autoreleasepool {
+                probe.makeZeroCopyMetalBuffer(device: dev) != nil
+            }
+            probe.unmap()
+            guard supportsZeroCopy else {
                 return nil
             }
             guard let library = try? dev.makeLibrary(source: Self.shaderSource, options: nil),

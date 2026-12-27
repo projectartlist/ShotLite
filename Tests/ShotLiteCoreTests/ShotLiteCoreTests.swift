@@ -2093,6 +2093,9 @@ struct ShotLiteCoreTests {
         #expect(probe[3] == 255)
 
         // 3. ImageDiffEngine auto-aligned shift must produce an opaque alignedAfterImage
+        //    Test both negative (`dx = -3`) and odd positive (`dx = +3`, 4-byte aligned SWAR destination) shifts
+        //    plus an odd-width tightly-packed BGRX image (`65×47`, row stride `260 % 8 == 4`) so both
+        //    `ImageEncoder.forceOpaqueBGRAAlpha` and `ImageDiffEngine` SWAR stores are proven unaligned-safe!
         let diff = try #require(ImageDiffEngine.computeDiff(before: bgrxA, after: bgrxB, autoAlign: true, maxAlignmentShift: 6))
         var diffProbe = [UInt8](repeating: 0, count: 4)
         let dCtx = try #require(CGContext(
@@ -2106,5 +2109,49 @@ struct ShotLiteCoreTests {
         ))
         dCtx.draw(diff.alignedAfterImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         #expect(diffProbe[3] == 255)
+
+        let reverseDiff = try #require(ImageDiffEngine.computeDiff(before: bgrxB, after: bgrxA, autoAlign: true, maxAlignmentShift: 6))
+        #expect(reverseDiff.alignmentDX == 3)
+
+        func makeOddBGRX(width ow: Int, height oh: Int, shiftX: Int) throws -> CGImage {
+            var bytes = [UInt8](repeating: 0, count: ow * oh * 4)
+            for y in 0..<oh {
+                for x in 0..<ow {
+                    let off = (y * ow + x) * 4
+                    let inBox = (x >= 12 + shiftX && x < 34 + shiftX && y >= 10 && y < 32)
+                    bytes[off + 0] = inBox ? 35 : 190
+                    bytes[off + 1] = inBox ? 155 : 95
+                    bytes[off + 2] = inBox ? 225 : 55
+                    bytes[off + 3] = 0
+                }
+            }
+            let provider = try #require(CGDataProvider(data: Data(bytes) as CFData))
+            return try #require(CGImage(
+                width: ow,
+                height: oh,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: ow * 4,
+                space: cs,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+            ))
+        }
+
+        let oddA = try makeOddBGRX(width: 65, height: 47, shiftX: 0)
+        let oddB = try makeOddBGRX(width: 65, height: 47, shiftX: 1)
+        let oddRaw = try #require(ImageEncoder.encodeRawBGRA(oddA))
+        let oddDecoded = try #require(ImageEncoder.decodeRawBGRA(oddRaw))
+        let oddCF = try #require(oddDecoded.dataProvider?.data)
+        let oddPtr = try #require(CFDataGetBytePtr(oddCF))
+        // Verify row 1 (byte offset 260, 4-byte aligned) and last pixel of row 1 both have alpha == 255
+        #expect(oddPtr[65 * 4 + 3] == 255)
+        #expect(oddPtr[65 * 4 + 64 * 4 + 3] == 255)
+
+        let oddDiff = try #require(ImageDiffEngine.computeDiff(before: oddB, after: oddA, autoAlign: true, maxAlignmentShift: 4))
+        #expect(oddDiff.diffImage.width == 65 && oddDiff.diffImage.height == 47)
     }
 }

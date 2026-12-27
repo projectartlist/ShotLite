@@ -300,10 +300,12 @@ public enum ImageDiffEngine {
                             if wB == wA {
                                 let even = (((wA & 0x00FF_00FF_00FF_00FF) &* 82) >> 8) & 0x00FF_00FF_00FF_00FF
                                 let odd  = (((wA >> 8) & 0x0000_00FF_0000_00FF) &* 82) & 0x0000_FF00_0000_FF00
-                                UnsafeMutableRawPointer(op).storeBytes(
-                                    of: even | odd | 0xFF00_0000_FF00_0000,
-                                    as: UInt64.self
-                                )
+                                var dimmedPair = even | odd | 0xFF00_0000_FF00_0000
+                                // Odd-width rows or odd positive dx shifts leave `op` 4-byte aligned;
+                                // use alignment-safe copyMemory instead of storeBytes(as: UInt64.self).
+                                withUnsafeBytes(of: &dimmedPair) { src in
+                                    UnsafeMutableRawPointer(op).copyMemory(from: src.baseAddress!, byteCount: 8)
+                                }
                             } else {
                                 diffSinglePixel(bp, ap, to: op)
                                 diffSinglePixel(bp.advanced(by: 4), ap.advanced(by: 4), to: op.advanced(by: 4))

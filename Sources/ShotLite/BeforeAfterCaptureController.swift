@@ -479,7 +479,6 @@ final class BeforeAfterCaptureController {
             backing: .buffered,
             defer: false
         )
-        panel.isOneShot = true
         panel.level = .floating
         panel.backgroundColor = .clear
         panel.isOpaque = false

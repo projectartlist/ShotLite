@@ -98,8 +98,12 @@ public enum ImageEncoder {
             var i = 0
             while i < pairCount {
                 let off = i * 8
-                let w = rowPtr.loadUnaligned(fromByteOffset: off, as: UInt64.self) | 0xFF00_0000_FF00_0000
-                rowPtr.storeBytes(of: w, toByteOffset: off, as: UInt64.self)
+                var w = rowPtr.loadUnaligned(fromByteOffset: off, as: UInt64.self) | 0xFF00_0000_FF00_0000
+                // Odd-width tightly-packed rows can be 4-byte aligned (bytesPerRow % 8 == 4);
+                // use alignment-safe copyMemory instead of storeBytes(as: UInt64.self).
+                withUnsafeBytes(of: &w) { src in
+                    rowPtr.advanced(by: off).copyMemory(from: src.baseAddress!, byteCount: 8)
+                }
                 i &+= 1
             }
             if hasOdd {

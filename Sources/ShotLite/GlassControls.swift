@@ -915,7 +915,6 @@ final class CaptureFlashEffect {
             backing: .buffered,
             defer: false
         )
-        panel.isOneShot = true
         panel.level = .screenSaver
         panel.backgroundColor = .clear
         panel.isOpaque = false
