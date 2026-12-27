@@ -17,7 +17,7 @@ permissions:
 jobs:
   release:
     name: Build & Publish Universal macOS Release
-    runs-on: macos-15
+    runs-on: macos-15-intel
 
     steps:
       - name: Checkout
